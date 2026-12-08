@@ -11,6 +11,7 @@
  */
 
 import { handleSimMessage as handleProtocol } from '../src/lib/simulation.ts';
+import { netPnl } from '../src/lib/multiplier.ts';
 
 const TICK_MS = 500;
 const SPIKE_ODDS = { BOOM1000: 1 / 700, BOOM500: 1 / 350, CRASH1000: 1 / 700, CRASH500: 1 / 350 };
@@ -187,13 +188,15 @@ export class Simulator {
       const engine = this.engines.get(contract.symbol);
       if (!engine) continue;
       const spot = engine.current;
-      const pct = (spot - contract.entrySpot) / contract.entrySpot;
-      const signed = contract.direction === 'BUY' ? pct : -pct;
-      // Deriv multiplier P/L: percentage move × multiplier × stake, minus commission.
-      const commission = contract.stake * 0.005;
-      let profit = round(contract.stake * contract.multiplier * signed * 100 - commission, 2);
-      // Multiplier losses cannot exceed the stake.
-      profit = Math.max(profit, -contract.stake);
+      // P/L comes from the shared multiplier model (src/lib/multiplier.ts) so the
+      // Node simulator, the browser simulator and the backtest cannot drift.
+      const profit = netPnl({
+        direction: contract.direction,
+        stake: contract.stake,
+        entrySpot: contract.entrySpot,
+        exitSpot: spot,
+        multiplier: contract.multiplier,
+      });
 
       contract.currentSpot = spot;
       contract.profit = profit;

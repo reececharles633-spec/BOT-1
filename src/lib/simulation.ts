@@ -228,10 +228,16 @@ export function handleSimMessage(session: SimSessionLike, msg: SimMessage): void
 
     const granularity = Number(msg.granularity || 60);
     const count = Number(msg.count || 120);
+    // `end` is a paging cursor: epoch seconds, or "latest". Backtests walk
+    // backwards through history, so ignoring it would return the same tail
+    // forever and stall the pager.
+    const end = msg.end == null || msg.end === 'latest' ? Infinity : Number(msg.end);
+
     if (msg.style === 'candles') {
       reply({ msg_type: 'candles', candles: engine.candles(granularity, count) });
     } else {
-      const tail = engine.history.slice(-count);
+      const upTo = Number.isFinite(end) ? engine.history.filter((t) => t.epoch <= end) : engine.history;
+      const tail = upTo.slice(-count);
       reply({
         msg_type: 'history',
         history: { prices: tail.map((t) => t.quote), times: tail.map((t) => t.epoch) },

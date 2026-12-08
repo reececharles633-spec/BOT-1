@@ -7,16 +7,34 @@
     color-scheme: dark;
   }
 
-  html,
+  html {
+    /* Keep the app pinned on desktop but let a phone scroll the document. */
+    height: 100%;
+    -webkit-text-size-adjust: 100%;
+  }
+
   body,
   #root {
-    height: 100%;
+    min-height: 100%;
   }
 
   body {
     @apply bg-terminal-950 text-slate-200;
     font-feature-settings: 'tnum' 1, 'cv02' 1;
-    overflow: hidden;
+    /* `overflow: hidden` here was the reason the bottom panels were unreachable
+       on a phone: the document could not scroll and the inner panels were
+       shorter than their content. Desktop locks scrolling in App's root div. */
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior-y: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* On a large screen the shell owns the viewport; nothing scrolls the page. */
+  @media (min-width: 1024px) {
+    body {
+      overflow: hidden;
+    }
   }
 
   /* Dense terminal scrollbars */
@@ -57,6 +75,12 @@
 @layer components {
   .panel {
     @apply flex min-h-0 flex-col rounded-lg border border-terminal-700/80 bg-terminal-900/70;
+  }
+
+  /* Panels own their scrolling, but only on desktop where they have a bounded
+     height. On phones a panel grows with its content so the page scrolls. */
+  .panel-scroll {
+    @apply min-h-0 flex-1 overflow-y-auto overscroll-contain;
   }
 
   .panel-header {
@@ -101,5 +125,15 @@
   .text-2xs {
     font-size: 10px;
     line-height: 1.25;
+  }
+
+  /* Momentum scrolling + no double-tap zoom on the touch targets. */
+  .touch-scroll {
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
+  }
+
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 }

@@ -50,7 +50,11 @@ export function Chart({ symbol, timeframe, candles, positions, closedTrades, onS
   const priceLinesRef = useRef<PriceLineEntry[]>([]);
   const lastSymbolRef = useRef<string>('');
   const lastDataLengthRef = useRef(0);
-  const { lastTick, tickRatePerMin } = useWorkstation();
+  // Select individual fields. Calling `useWorkstation()` bare subscribes the
+  // chart to every store mutation, including 400 log entries and per-tick
+  // position writes — that was the main source of jank while price streamed in.
+  const lastTick = useWorkstation((s) => s.lastTick);
+  const tickRatePerMin = useWorkstation((s) => s.tickRatePerMin);
 
   const instrument = INSTRUMENTS[symbol];
 
@@ -106,8 +110,19 @@ export function Chart({ symbol, timeframe, candles, positions, closedTrades, onS
     chartRef.current = chart;
     seriesRef.current = series;
 
-    const observer = new ResizeObserver(() => {
-      if (container.clientWidth && container.clientHeight) chart.applyOptions({ width: container.clientWidth });
+    // `autoSize` already tracks the container; this only re-fits the time axis
+    // when the box genuinely changes size (e.g. rotate to landscape).
+    let lastWidth = container.clientWidth;
+    let lastHeight = container.clientHeight;
+    const observer = new ResizeObserver((entries) => {
+      const box = entries[0]?.contentRect;
+      if (!box) return;
+      const width = Math.round(box.width);
+      const height = Math.round(box.height);
+      if (width === lastWidth && height === lastHeight) return;
+      lastWidth = width;
+      lastHeight = height;
+      chart.timeScale().applyOptions({ barSpacing: Math.max(4, Math.min(12, width / 80)) });
     });
     observer.observe(container);
 
@@ -280,7 +295,7 @@ export function Chart({ symbol, timeframe, candles, positions, closedTrades, onS
   }, [candles.length]);
 
   return (
-    <section className="panel relative overflow-hidden">
+    <section className="panel relative h-[52vh] overflow-hidden max-lg:min-h-[320px] lg:h-auto">
       {/* toolbar */}
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-terminal-700/70 px-3 py-2">
         <div className="flex items-center gap-2">

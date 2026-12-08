@@ -47,11 +47,30 @@ export function ConfigPanel() {
   const [placing, setPlacing] = useState(false);
 
   // The strategy mutates its status synchronously outside React's render loop,
-  // so poll it at a UI cadence rather than re-rendering on every tick.
+  // so poll it at a UI cadence. Only assign when something actually changed:
+  // previously this replaced the object every 400ms, re-rendering ~40 inputs.
   useEffect(() => {
-    const read = () => setStatus(getStrategy()?.getStatus() ?? null);
+    const read = () => {
+      const next = getStrategy()?.getStatus() ?? null;
+      setStatus((prev) => {
+        if (prev === next) return prev;
+        if (
+          prev &&
+          next &&
+          prev.state === next.state &&
+          prev.message === next.message &&
+          prev.spikesCaptured === next.spikesCaptured &&
+          prev.entriesToday === next.entriesToday &&
+          prev.distanceToZone === next.distanceToZone &&
+          prev.activeZone?.price === next.activeZone?.price
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
     read();
-    const timer = setInterval(read, 400);
+    const timer = setInterval(read, 500);
     return () => clearInterval(timer);
   }, [config.symbol]);
 
@@ -63,8 +82,8 @@ export function ConfigPanel() {
   const stakeTooHigh = config.stake > risk.maxStakePerTrade;
 
   return (
-    <section className="panel min-h-0 overflow-y-auto">
-      <header className="panel-header sticky top-0 z-10 bg-terminal-900">
+    <section className="panel lg:min-h-0 lg:overflow-y-auto">
+      <header className="panel-header sticky top-0 z-20 bg-terminal-900">
         <span className="panel-title">
           <Crosshair className="h-3.5 w-3.5" />
           Strategy controller

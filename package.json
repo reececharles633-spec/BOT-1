@@ -13,7 +13,7 @@
     "start": "node server/index.mjs --serve-dist",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:integration": "vitest run",
+    "test:integration": "VITEST_INTEGRATION=true node server/index.mjs & sleep 2 && VITEST_INTEGRATION=true vitest run src/strategies; kill %1",
     "verify:protocol": "node scripts/verify-protocol.mjs",
     "verify:proxy": "node scripts/verify-proxy.mjs",
     "verify:all": "npm run typecheck && npm run verify:protocol && npm run verify:proxy && npm run test",

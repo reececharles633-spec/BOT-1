@@ -53,7 +53,7 @@ export function ReceiptsPanel() {
   };
 
   return (
-    <section className="panel min-h-0">
+    <section className="panel lg:min-h-0">
       <header className="panel-header">
         <div className="flex items-center gap-2">
           <span className="panel-title">
@@ -70,7 +70,7 @@ export function ReceiptsPanel() {
         </div>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div className="min-h-0 overflow-x-auto lg:flex-1 lg:overflow-y-auto">
         {trades.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-1 px-6 py-8 text-center">
             <Receipt className="h-6 w-6 text-slate-700" />

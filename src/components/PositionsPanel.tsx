@@ -10,6 +10,9 @@ export function PositionsPanel() {
   const positions = useWorkstation((s) => s.positions);
   const closePosition = useWorkstation((s) => s.closePosition);
   const currency = useWorkstation((s) => s.currency);
+  // ZERO-TICK UPDATE NOTE: the strategy mutates open positions on every tick,
+  // so this table re-renders at tick rate by design. Rows are keyed by contract
+  // id and the numbers are text-only, which keeps each paint to a few nodes.
 
   const totals = useMemo(() => {
     const unrealised = positions.reduce((acc, p) => acc + p.profit, 0);
@@ -18,7 +21,7 @@ export function PositionsPanel() {
   }, [positions]);
 
   return (
-    <section className="panel min-h-0">
+    <section className="panel lg:min-h-0">
       <header className="panel-header">
         <div className="flex items-center gap-2">
           <span className="panel-title">
@@ -43,7 +46,7 @@ export function PositionsPanel() {
         </div>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div className="min-h-0 overflow-x-auto lg:flex-1 lg:overflow-y-auto">
         {positions.length === 0 ? (
           <EmptyState />
         ) : (
