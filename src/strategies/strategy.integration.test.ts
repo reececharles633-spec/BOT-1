@@ -203,18 +203,40 @@ describe('Deriv workstation · live simulator integration', () => {
     expect(Math.abs(h.socket.lastTick?.quote ?? 0)).toBeGreaterThan(0);
   });
 
-  it('refuses a direction that violates Boom/Crash rules', async () => {
+  it('routes a counter-direction order and warns instead of refusing it', async () => {
+    // Deriv lists MULTDOWN on Boom; refusing it was our restriction. The
+    // operator may fade the spike, and must be told what that costs them.
     h = await buildHarness();
     const result = await h.manager.executeEntry({
       symbol: 'BOOM1000',
-      direction: 'SELL', // Boom may only be bought
+      direction: 'SELL',
       stake: 0.5,
       stopLossTicks: 10,
-      strategyId: 'test',
-      reason: 'illegal direction',
+      strategyId: 'manual',
+      reason: 'operator fade',
+      manualDirection: true,
     });
-    expect(result).toBeNull();
-    expect(h.logs.some((l) => l.includes('only permits BUY'))).toBe(true);
+    expect(result).not.toBeNull();
+    expect(result!.contractType).toBe('MULTDOWN');
+    expect(h.logs.some((l) => l.includes('against the upward spike bias'))).toBe(true);
+  });
+
+  it('opens a batch of contracts for one signal', async () => {
+    h = await buildHarness({ maxOpenPositions: 10 });
+    h.socket.subscribeTicks('BOOM1000');
+    for (let i = 0; i < 3; i += 1) {
+      const position = await h.manager.executeEntry({
+        symbol: 'BOOM1000',
+        direction: 'BUY',
+        stake: 0.5,
+        stopLossTicks: 10,
+        strategyId: 'strategy-1',
+        reason: `batch ${i + 1}/3`,
+      });
+      expect(position).not.toBeNull();
+    }
+    expect(h.positions).toHaveLength(3);
+    expect(new Set(h.positions.map((p) => p.contractId)).size).toBe(3);
   });
 
   it('blocks an order that exceeds the per-trade stake cap', async () => {

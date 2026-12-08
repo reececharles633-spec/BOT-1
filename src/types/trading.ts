@@ -65,6 +65,21 @@ export interface EntryParams {
   /** Strategy id that produced the signal (for audit + receipt attribution). */
   strategyId: string;
   reason: string;
+  /**
+   * Multiplier scale (x100 by default). Carried on the entry so a position
+   * rehydrated from the exchange is valued the same way it was opened.
+   */
+  multiplier?: number;
+  /**
+   * True when the operator chose the direction themselves.
+   *
+   * Boom and Crash are asymmetric instruments: the spike (and therefore the
+   * edge in Strategy 1) only exists in one direction. A manual direction is
+   * still routed — the operator is never locked out — but it is excluded from
+   * the strategy's spike hunt, so its spike exits and counters cannot pollute
+   * the live statistics. The order router logs the trade-off.
+   */
+  manualDirection?: boolean;
 }
 
 export interface OpenPosition {
@@ -93,6 +108,8 @@ export interface OpenPosition {
   strategyId: string;
   /** Max favourable excursion in points, used for the trailing rule. */
   peakFavourable: number;
+  /** True when the operator picked the direction against the instrument's bias. */
+  manualDirection?: boolean;
   /** True once the strategy has asked Deriv to sell; blocks double-sells. */
   closing: boolean;
   /** Simulation-only flag so the UI can badge synthetic fills. */

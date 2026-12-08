@@ -15,9 +15,9 @@
  * All numeric inputs are in **points** (Deriv quote units, 0.01 for these
  * synthetics) unless the label says otherwise. The UI converts.
  */
-import type { Candle, SymbolCode, Tick, Timeframe, Zone } from '@/types/market';
+import type { Candle, Swing, SymbolCode, Tick, Timeframe, Zone } from '@/types/market';
 import { INSTRUMENTS } from '@/types/market';
-import type { EntryParams, OpenPosition } from '@/types/trading';
+import type { EntryParams, OpenPosition, TradeDirection } from '@/types/trading';
 import type {
   ITradingStrategy,
   MarketState,
@@ -26,6 +26,7 @@ import type {
   StrategyStatus,
 } from '@/types/strategy';
 import {
+  atr,
   pointsToPrice,
   priceDeltaToPoints,
   roundTo,
@@ -35,6 +36,16 @@ import {
 
 export interface SpikeHunterConfig {
   symbol: SymbolCode;
+  /**
+   * Which side to trade.
+   *
+   * `auto` keeps the instrument's natural bias (Boom → BUY the spike, Crash →
+   * SELL it), which is the only side that has the asymmetric edge. `buy`/`sell`
+   * let the operator fade the instrument instead: on Boom that means selling
+   * the bleed, on Crash buying it. Both are routed through the same multiplier
+   * maths and the same risk gates — nothing is blocked.
+   */
+  direction: TradingSide;
   stake: number;
   /** Points against entry before the hard exit fires. */
   stopLossTicks: number;
@@ -44,6 +55,14 @@ export interface SpikeHunterConfig {
   breakevenTicks: number;
   /** Maximum simultaneous positions for this strategy. */
   maxConcurrentTrades: number;
+  /**
+   * How many contracts to open per signal.
+   *
+   * A confirmed setup fires this many entries back to back. They are separate
+   * contracts with their own stops, so they scale the position exactly like a
+   * bigger stake would, but each one can be closed independently.
+   */
+  contractsPerSignal: number;
   /** Bars of M15 history scanned for structure. */
   zoneLookbackBars: number;
   /** Points of proximity to a zone that arms the setup. */
@@ -60,14 +79,34 @@ export interface SpikeHunterConfig {
   takeProfitTicks: number;
 }
 
+/** Operator-selectable side. `auto` = the instrument's spike direction. */
+export type TradingSide = 'auto' | 'buy' | 'sell';
+
+/**
+ * The direction the spike (and therefore Strategy 1's edge) occurs in:
+ * Boom spikes up, Crash spikes down.
+ */
+export function naturalDirection(symbol: SymbolCode): TradeDirection {
+  return INSTRUMENTS[symbol].kind === 'boom' ? 'BUY' : 'SELL';
+}
+
+/** Resolve `auto | buy | sell` into a concrete order direction. */
+export function resolveDirection(symbol: SymbolCode, side: TradingSide): TradeDirection {
+  if (side === 'buy') return 'BUY';
+  if (side === 'sell') return 'SELL';
+  return naturalDirection(symbol);
+}
+
 export const DEFAULT_SPIKE_CONFIG: SpikeHunterConfig = {
   symbol: 'BOOM1000',
+  direction: 'auto',
   stake: 0.5,
   stopLossTicks: 15,
   // A Boom 1000 spike is typically 40-80 points; 15 is a sane alert floor.
   spikeThresholdPips: 15,
   breakevenTicks: 10,
   maxConcurrentTrades: 1,
+  contractsPerSignal: 1,
   zoneLookbackBars: 60,
   zoneBufferPips: 8,
   closeOnSpike: true,
@@ -76,6 +115,43 @@ export const DEFAULT_SPIKE_CONFIG: SpikeHunterConfig = {
   cooldownSeconds: 45,
   takeProfitTicks: 0,
 };
+
+/**
+ * Build the support/resistance zones a spike setup can arm on.
+ *
+ * The clustering tolerance is the part that matters, and it is easy to get
+ * wrong: it used to be derived from `zoneBufferPips` (the *arming* distance, 8
+ * points by default). On an M15 chart a Boom index ranges over ~250 points and
+ * the noise between ticks is a couple of points, so two swings essentially never
+ * land within 12 points of each other — no zones, no arming, no trades. The
+ * strategy looked broken when it was only mis-tuned.
+ *
+ * Tolerance is now a fraction of the chart's own volatility (ATR), which is what
+ * "these two touches are the same level" actually means. `zoneBufferPips` keeps
+ * its real job: how close price must come to a level before we act on it.
+ */
+export function buildStructureZones(
+  swings: Swing[],
+  candles: Candle[],
+  opts: { buffer: number; pipSize: number; timeframe: Timeframe; minZoneTouches: number },
+): Zone[] {
+  const { buffer, pipSize, timeframe, minZoneTouches } = opts;
+  const range = atr(candles, 14) ?? pointsToPrice(40, pipSize);
+  // Half an average bar range groups neighbouring touches without merging
+  // genuinely distinct levels. Never collapse below ~1.5x the arming buffer.
+  const tolerance = Math.max(range * 0.5, buffer * 1.5, pointsToPrice(3, pipSize));
+
+  const clustered = buildZones(swings, { tolerance, buffer, timeframe, limit: 8 });
+  const strong = clustered.filter((z) => z.touches >= Math.max(1, minZoneTouches));
+  if (strong.length) return strong;
+
+  // Nothing repeated yet. Rather than sit idle waiting for a level to be hit
+  // twice, fall back to the single-touch levels — a swing high/low *is* a
+  // structural level, it has simply not been revisited in this window. The
+  // strategy still requires price to reach it before trading, so this widens
+  // opportunity without inventing entries.
+  return [...clustered].sort((a, b) => b.touches - a.touches).slice(0, 4);
+}
 
 const MAX_RECENT_DELTAS = 500;
 
@@ -158,9 +234,20 @@ export class SpikeHunterStrategy implements ITradingStrategy {
     };
   }
 
-  /** Boom → BUY only. Crash → SELL only. */
-  private allowedDirection(): 'BUY' | 'SELL' {
-    return INSTRUMENTS[this.config.symbol].kind === 'boom' ? 'BUY' : 'SELL';
+  /**
+   * Resolve the configured side against the instrument's natural bias.
+   *
+   * `auto` follows the spike (Boom up, Crash down). An explicit side is
+   * honoured as-is — the operator is never locked out — but `usesNaturalBias`
+   * below tells the rest of the strategy whether the spike edges still apply.
+   */
+  allowedDirection(): TradeDirection {
+    return resolveDirection(this.config.symbol, this.config.direction);
+  }
+
+  /** True when the configured side matches the instrument's spike direction. */
+  usesNaturalBias(): boolean {
+    return this.allowedDirection() === naturalDirection(this.config.symbol);
   }
 
   // ───────────────────────────────────────────────────────────── tick flow ──
@@ -258,16 +345,12 @@ export class SpikeHunterStrategy implements ITradingStrategy {
     const pipSize = INSTRUMENTS[symbol].pipSize;
     const buffer = pointsToPrice(zoneBufferPips, pipSize);
 
-    // Tolerance for clustering swings: 1.5x the buffer keeps zones tight.
-    const zones = buildZones(swings, {
-      tolerance: buffer * 1.5,
-      buffer,
-      timeframe,
-      limit: 8,
-    }).filter((z) => z.touches >= minZoneTouches);
-
-    const isBoom = INSTRUMENTS[symbol].kind === 'boom';
-    const wanted: Zone['kind'] = isBoom ? 'support' : 'resistance';
+    // Structure follows the side actually being traded: buying means buying
+    // support, selling means selling resistance. This keeps a fade (selling
+    // Boom) hunting the right levels instead of the ones it would buy.
+    const isLong = this.allowedDirection() === 'BUY';
+    const zones = buildStructureZones(swings, window, { buffer, pipSize, timeframe, minZoneTouches });
+    const wanted: Zone['kind'] = isLong ? 'support' : 'resistance';
     const directional = zones.filter((z) => z.kind === wanted);
 
     if (!directional.length) {
@@ -278,20 +361,17 @@ export class SpikeHunterStrategy implements ITradingStrategy {
     }
 
     const price = market.lastTick?.quote ?? window[window.length - 1].close;
-    // For Boom we want the nearest support *below* price; for Crash the
-    // nearest resistance *above* price.
+    // Long: nearest support *below* price. Short: nearest resistance *above*.
     const candidates = directional
-      .filter((z) => (isBoom ? z.price <= price + z.buffer : z.price >= price - z.buffer))
-      .sort((a, b) =>
-        isBoom ? b.price - a.price : a.price - b.price,
-      );
+      .filter((z) => (isLong ? z.price <= price + z.buffer : z.price >= price - z.buffer))
+      .sort((a, b) => (isLong ? b.price - a.price : a.price - b.price));
 
     const zone = candidates[0] ?? directional.sort((a, b) => b.touches - a.touches)[0];
     this.activeZone = zone;
 
     const distancePoints = roundTo(Math.abs(price - zone.price) / 0.01, 1);
     // Distance is measured to the near edge of the buffer, not the centre.
-    const edge = isBoom ? zone.high : zone.low;
+    const edge = isLong ? zone.high : zone.low;
     const edgeDistance = roundTo(Math.abs(price - edge) / 0.01, 1);
     this.distanceToZone = edgeDistance;
 
@@ -309,11 +389,11 @@ export class SpikeHunterStrategy implements ITradingStrategy {
     if (!zone) return;
 
     const price = tick.quote;
-    const isBoom = INSTRUMENTS[this.config.symbol].kind === 'boom';
+    const isLong = this.allowedDirection() === 'BUY';
 
     // Re-arm only when we are genuinely at the zone, not merely near it.
     const inZone = price >= zone.low && price <= zone.high;
-    const reclaiming = isBoom
+    const reclaiming = isLong
       ? price > zone.low && price < zone.high + zone.buffer
       : price < zone.high && price > zone.low - zone.buffer;
 
@@ -332,16 +412,51 @@ export class SpikeHunterStrategy implements ITradingStrategy {
       return;
     }
 
+    // One signal = `contractsPerSignal` contracts, fired back to back. Each is a
+    // separate contract with its own stop, so they scale the position without
+    // turning the whole thing into one all-or-nothing order.
+    const batch = this.clampBatchSize();
     // Fire and forget; executeEntry guards against duplicate in-flight orders.
-    void this.executeEntry({
-      symbol: this.config.symbol,
-      direction: this.allowedDirection(),
-      stake: this.config.stake,
-      stopLossTicks: this.config.stopLossTicks,
-      takeProfitTicks: this.config.spikeThresholdPips,
-      strategyId: this.id,
-      reason: `${zone.kind} bounce @ ${zone.price.toFixed(2)} (${zone.touches} touches)`,
-    });
+    void this.enterBatch(batch, `${zone.kind} @ ${zone.price.toFixed(2)} (${zone.touches} touches)`);
+  }
+
+  /** Contracts per signal, clamped to the slots still available. */
+  private clampBatchSize(): number {
+    const configured = Math.max(1, Math.round(this.config.contractsPerSignal));
+    const free = Math.max(1, this.config.maxConcurrentTrades) - this.openPositions().length;
+    return Math.max(0, Math.min(configured, free));
+  }
+
+  /**
+   * Open a batch of contracts for one signal.
+   *
+   * Entries are sequential on purpose: the exchange assigns contract ids one at
+   * a time, and firing them in parallel makes it impossible to attribute a
+   * rejection to a specific slot. A failure stops the batch — there is no point
+   * asking for slots 3-5 after slot 2 was refused for margin.
+   */
+  private async enterBatch(count: number, reason: string): Promise<void> {
+    if (count <= 0) return;
+    for (let i = 0; i < count; i += 1) {
+      const position = await this.executeEntry({
+        symbol: this.config.symbol,
+        direction: this.allowedDirection(),
+        stake: this.config.stake,
+        stopLossTicks: this.config.stopLossTicks,
+        // Spike capture is only meaningful on the instrument's own spike. A
+        // counter-direction trade falls back to the take-profit cap instead.
+        takeProfitTicks: this.usesNaturalBias()
+          ? this.config.spikeThresholdPips
+          : this.config.takeProfitTicks,
+        strategyId: this.id,
+        reason: count > 1 ? `${reason} · ${i + 1}/${count}` : reason,
+        multiplier: this.ctx.getMultiplier?.() ?? 100,
+      });
+      if (!position) break;
+    }
+    if (count > 1) {
+      this.ctx.log('STRAT1', `Signal fired ${count} contracts — ${this.openPositions().length}/${this.config.maxConcurrentTrades} slots now open.`);
+    }
   }
 
   async executeEntry(params: EntryParams): Promise<OpenPosition | null> {
@@ -352,7 +467,10 @@ export class SpikeHunterStrategy implements ITradingStrategy {
       return null;
     }
     try {
-      const position = await this.ctx.executeEntry(params);
+      const position = await this.ctx.executeEntry({
+        ...params,
+        multiplier: params.multiplier ?? this.ctx.getMultiplier?.() ?? 100,
+      });
       if (!position) return null;
       this.owned.add(position.contractId);
       this.entryPrice.set(position.contractId, position.entrySpot);
@@ -377,9 +495,18 @@ export class SpikeHunterStrategy implements ITradingStrategy {
     return this.ctx.getOpenPositions();
   }
 
+  /**
+   * Positions this strategy is responsible for.
+   *
+   * Manually-opened counter-direction trades are deliberately excluded: their
+   * exits must not be driven by spike rules that only make sense on the
+   * instrument's natural side, and their results must not be counted as spikes
+   * captured. They still appear in the ledger and can be closed by hand.
+   */
   private ownedPositions(): OpenPosition[] {
-    const all = this.openPositions();
-    return all.filter((p) => p.strategyId === this.id || this.owned.has(p.contractId));
+    return this.openPositions().filter(
+      (p) => (p.strategyId === this.id || this.owned.has(p.contractId)) && !p.manualDirection,
+    );
   }
 
   async manageOpenTrades(tick?: Tick): Promise<void> {
@@ -409,9 +536,14 @@ export class SpikeHunterStrategy implements ITradingStrategy {
       }
 
       // 2. Spike capture — a single-tick move beyond the threshold.
+      //
+      // Only meaningful on the instrument's natural side. A counter-direction
+      // trade (e.g. selling Boom) would otherwise "capture" the very spike it
+      // is positioned against, booking a win on a losing move.
       const tickDelta = lastTick ? lastTick.change : 0;
       const spikeMove = pos.direction === 'BUY' ? tickDelta : -tickDelta;
-      if (!pos.spikeCaptured && lastTick && spikeMove >= this.config.spikeThresholdPips) {
+      const spikeApplies = pos.direction === naturalDirection(pos.symbol);
+      if (spikeApplies && !pos.spikeCaptured && lastTick && spikeMove >= this.config.spikeThresholdPips) {
         this.spikesCaptured += 1;
         this.ctx.updatePosition(pos.contractId, { spikeCaptured: true, breakevenArmed: true });
         this.ctx.log(

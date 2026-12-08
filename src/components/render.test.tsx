@@ -331,15 +331,62 @@ describe('ConfigPanel', () => {
     }
   });
 
-  it('locks direction to BUY for Boom and SELL for Crash', () => {
-    useWorkstation.setState({ strategyConfig: { ...useWorkstation.getState().strategyConfig, symbol: 'BOOM1000' } });
+  it('explains each instrument bias but never locks the operator in', () => {
+    useWorkstation.setState({
+      strategyConfig: { ...useWorkstation.getState().strategyConfig, symbol: 'BOOM1000', direction: 'auto' },
+    });
     const { unmount } = render(<ConfigPanel />);
-    expect(screen.getByText(/Boom spikes up/i)).toBeInTheDocument();
+    // The bias is described as the edge, not as a restriction.
+    expect(screen.getByText(/Boom 1000 Index drifts down and spikes up/i)).toBeInTheDocument();
+    // Both sides are selectable for any instrument.
+    expect(screen.getByRole('button', { name: /^Buy/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Sell/ })).toBeInTheDocument();
+    expect(screen.queryByText(/BUY only/i)).not.toBeInTheDocument();
     unmount();
 
-    useWorkstation.setState({ strategyConfig: { ...useWorkstation.getState().strategyConfig, symbol: 'CRASH1000' } });
+    useWorkstation.setState({
+      strategyConfig: { ...useWorkstation.getState().strategyConfig, symbol: 'CRASH1000', direction: 'auto' },
+    });
     render(<ConfigPanel />);
-    expect(screen.getByText(/Crash spikes down/i)).toBeInTheDocument();
+    expect(screen.getByText(/Crash 1000 Index drifts up and spikes down/i)).toBeInTheDocument();
+  });
+
+  it('switches the strategy to the other side and warns that it is a fade', () => {
+    useWorkstation.setState({
+      strategyConfig: { ...useWorkstation.getState().strategyConfig, symbol: 'BOOM1000', direction: 'auto' },
+    });
+    render(<ConfigPanel />);
+
+    fireEvent.click(screen.getByRole('button', { name: /^Sell/ }));
+    expect(useWorkstation.getState().strategyConfig.direction).toBe('sell');
+    // Fading the spike is allowed but must be called out, not hidden.
+    expect(screen.getByText(/fading Boom 1000 Index/i)).toBeInTheDocument();
+    expect(screen.getByText(/spike exit and spike statistics only apply on the BUY side/i)).toBeInTheDocument();
+  });
+
+  it('lets the manual ticket pick either side', () => {
+    useWorkstation.setState({
+      strategyConfig: { ...useWorkstation.getState().strategyConfig, symbol: 'BOOM1000', direction: 'auto' },
+    });
+    render(<ConfigPanel />);
+    fireEvent.click(screen.getByRole('button', { name: 'SELL' }));
+    expect(screen.getByRole('button', { name: /SELL 0\.50 USD/i })).toBeInTheDocument();
+    expect(screen.getByText(/Against the spike bias/i)).toBeInTheDocument();
+  });
+
+  it('sets how many contracts one signal opens', () => {
+    useWorkstation.setState({
+      strategyConfig: { ...useWorkstation.getState().strategyConfig, symbol: 'BOOM1000' },
+    });
+    render(<ConfigPanel />);
+    expect(screen.getByText('Contracts / signal')).toBeInTheDocument();
+    // Scope to the field's own label so the many other "1" inputs are ignored.
+    const label = screen.getByText('Contracts / signal').closest('label') as HTMLElement;
+    const input = within(label).getByRole('spinbutton');
+    // NumberField commits on blur/Enter, so the draft alone changes nothing.
+    fireEvent.change(input, { target: { value: '4' } });
+    fireEvent.blur(input);
+    expect(useWorkstation.getState().strategyConfig.contractsPerSignal).toBe(4);
   });
 
   it('disables the manual ticket until authorized and armed', () => {

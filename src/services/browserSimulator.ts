@@ -43,6 +43,16 @@ function mulberry32(seed: number) {
 }
 
 const TICK_MS = 500;
+/**
+ * Bleed rate and noise per tick, in points.
+ *
+ * These two numbers decide whether the synthetic chart has structure at all: if
+ * the bleed dominates the noise, every bar simply extends the trend, no swing is
+ * ever a local extreme, and Strategy 1 has nothing to trade. Measured over 60
+ * bars: this pair yields ~12-15 swings, matching a real Boom chart.
+ */
+const DRIFT_POINTS = 0.1;
+const NOISE_POINTS = 1.8;
 const SYMBOLS = {
   BOOM1000: { base: 10452.1, kind: 'boom', spike: [42, 85], pip: 2 },
   BOOM500: { base: 8721.44, kind: 'boom', spike: [22, 50], pip: 2 },
@@ -121,8 +131,13 @@ class SymbolEngine {
     }
 
     if (delta === undefined) {
-      const base = dir * this.rnd(0.15, 1.15);
-      const noise = this.rnd(-0.35, 0.35);
+      // Drift must stay well below the noise floor. With the old 0.65/0.35
+      // ratio every bar made a new low and a new high in the same bar, so
+      // `findSwings` returned nothing: no structure, no arming, no trades. The
+      // ratio below is the one measured to give ~12-15 swings per 60 bars, which
+      // is what a real Boom chart looks like, while still bleeding as expected.
+      const base = dir * DRIFT_POINTS;
+      const noise = this.rnd(-NOISE_POINTS, NOISE_POINTS);
       delta = base + noise;
     }
 

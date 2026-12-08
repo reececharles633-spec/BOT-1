@@ -32,6 +32,10 @@ export function upsertPosition(ledger: OpenPosition[], incoming: OpenPosition): 
     stake: existing.stake || incoming.stake,
     hardStopPrice: existing.hardStopPrice ?? incoming.hardStopPrice,
     peakFavourable: Math.max(existing.peakFavourable, incoming.peakFavourable),
+    // The multiplier and the manual-direction flag are decided at entry, so a
+    // later exchange update must never overwrite them.
+    multiplier: existing.multiplier || incoming.multiplier,
+    manualDirection: existing.manualDirection ?? incoming.manualDirection,
   };
   const next = [...ledger];
   next[index] = merged;

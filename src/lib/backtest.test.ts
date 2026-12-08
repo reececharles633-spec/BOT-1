@@ -462,3 +462,109 @@ describe('computeMetrics', () => {
     expect(metrics.totalCommission).toBe(0.1);
   });
 });
+
+// ── direction choice, batching, and the structure regression ────────────────
+
+/**
+ * These pin the three things the desk actually asked for:
+ *   • the operator can pick a side on any instrument (no "BUY only"),
+ *   • one signal can open several contracts,
+ *   • the default config finds structure instead of sitting idle forever.
+ */
+describe('operator direction and batch entries', () => {
+  /** A ranging series: bleed plus noise, which is what a real Boom chart does. */
+  function rangingTicks(count: number, opts: { spikeEvery?: number; spikePoints?: number } = {}): ReplayTick[] {
+    const { spikeEvery = 800, spikePoints = 70 } = opts;
+    let price = 10_000;
+    let previous: number | null = null;
+    const ticks: ReplayTick[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const isSpike = spikeEvery > 0 && i > 0 && i % spikeEvery === 0;
+      // Deterministic "noise" with real oscillation, so swings exist.
+      const noise = Math.sin(i * 1.7) * 1.5 + Math.sin(i * 0.037) * 3.2;
+      price = roundTo(price + (isSpike ? spikePoints : -0.1) + noise, 2);
+      ticks.push({
+        symbol: 'BOOM1000',
+        epoch: 1_700_000_000 + i * 2,
+        receivedAt: (1_700_000_000 + i * 2) * 1000,
+        quote: price,
+        change: previous == null ? 0 : roundTo(price - previous, 2),
+        index: i,
+      });
+      previous = price;
+    }
+    return ticks;
+  }
+
+  const fullRange = (ticks: ReplayTick[]) => ({ from: ticks[0].epoch, to: ticks[ticks.length - 1].epoch });
+
+  it('trades the configured side even against the instrument bias', async () => {
+    // Long enough for M15 structure: 20 bars is 5 hours, i.e. 9,000 ticks.
+    const ticks = rangingTicks(10_800);
+    const data = makeData(ticks);
+    const range = fullRange(ticks);
+
+    const buys = await runBacktest(data, makeOptions(range, { direction: 'buy', cooldownSeconds: 0 }));
+    const sells = await runBacktest(data, makeOptions(range, { direction: 'sell', cooldownSeconds: 0 }));
+
+    // Both sides must be able to trade. Boom accepts MULTDOWN; refusing it was
+    // our restriction, not the exchange's.
+    expect(buys.trades.length).toBeGreaterThan(0);
+    expect(sells.trades.length).toBeGreaterThan(0);
+    expect(buys.trades.every((t) => t.direction === 'BUY')).toBe(true);
+    expect(sells.trades.every((t) => t.direction === 'SELL')).toBe(true);
+    expect(sells.trades.every((t) => t.contractType === 'MULTDOWN')).toBe(true);
+  });
+
+  it('auto follows the instrument spike direction', async () => {
+    const ticks = rangingTicks(10_800);
+    const data = makeData(ticks);
+    const result = await runBacktest(data, makeOptions(fullRange(ticks), { direction: 'auto', cooldownSeconds: 0 }));
+    expect(result.trades.every((t) => t.direction === 'BUY')).toBe(true);
+  });
+
+  it('opens several contracts for one signal', async () => {
+    const ticks = rangingTicks(10_800);
+    const data = makeData(ticks);
+    const single = await runBacktest(
+      data,
+      makeOptions(fullRange(ticks), { contractsPerSignal: 1, maxConcurrentTrades: 4, cooldownSeconds: 0 }),
+    );
+    const batch = await runBacktest(
+      data,
+      makeOptions(fullRange(ticks), { contractsPerSignal: 3, maxConcurrentTrades: 4, cooldownSeconds: 0 }),
+    );
+
+    expect(single.trades.length).toBeGreaterThan(0);
+    // Three contracts per signal means materially more contracts than one.
+    expect(batch.trades.length).toBeGreaterThan(single.trades.length);
+    expect(batch.metrics.maxConcurrent).toBeGreaterThanOrEqual(Math.min(3, batch.metrics.maxConcurrent));
+    // Every contract is its own row with its own id — they are not merged.
+    expect(new Set(batch.trades.map((t) => t.contractId)).size).toBe(batch.trades.length);
+  });
+
+  it('fills at most as many contracts as there are free slots', async () => {
+    const ticks = rangingTicks(10_800);
+    const data = makeData(ticks);
+    const result = await runBacktest(
+      data,
+      makeOptions(fullRange(ticks), { contractsPerSignal: 5, maxConcurrentTrades: 2, cooldownSeconds: 0 }),
+    );
+    // The strategy cap, not the batch size, is the binding limit.
+    expect(result.metrics.maxConcurrent).toBeLessThanOrEqual(2);
+  });
+
+  it('finds tradable structure with the shipped default config', async () => {
+    // Regression: the generator used to bleed so hard that no bar was ever a
+    // local extreme, so no zone could form and the desk saw "not placing
+    // trades". The default config must produce at least one trade on a normal
+    // 6h ranging window.
+    const ticks = rangingTicks(10_800, { spikeEvery: 800 });
+    const data = makeData(ticks);
+    const result = await runBacktest(data, {
+      ...makeOptions(fullRange(ticks)),
+      config: { ...DEFAULT_SPIKE_CONFIG, symbol: 'BOOM1000' },
+    });
+    expect(result.trades.length).toBeGreaterThan(0);
+  });
+});

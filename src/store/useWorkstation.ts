@@ -61,6 +61,8 @@ export interface WorkstationState {
   positions: OpenPosition[];
   closedTrades: ClosedTrade[];
   risk: RiskLimits;
+  /** Deriv multiplier scale for every multiplier contract (default 100). */
+  multiplier: number;
 
   // ── strategy ────────────────────────────────────────────────────────────
   strategyConfig: SpikeHunterConfig;
@@ -86,9 +88,10 @@ export interface WorkstationState {
   setStrategyEnabled: (enabled: boolean) => Promise<void>;
   updateStrategyConfig: (patch: Partial<SpikeHunterConfig>) => void;
   updateRisk: (patch: Partial<RiskLimits>) => void;
+  setMultiplier: (multiplier: number) => void;
   closePosition: (contractId: string) => Promise<void>;
   killAll: () => Promise<void>;
-  manualBuy: (direction: 'BUY' | 'SELL', stake: number) => Promise<void>;
+  manualBuy: (direction: 'BUY' | 'SELL', stake: number, contracts?: number) => Promise<void>;
   log: (level: LogEntry['level'], message: string) => void;
   clearLogs: () => void;
   getMarketState: () => MarketState;
@@ -121,11 +124,15 @@ const sanitiseConfig = (value: unknown): SpikeHunterConfig => {
     symbol: (['BOOM1000', 'BOOM500', 'CRASH1000', 'CRASH500'] as const).includes(raw.symbol as SymbolCode)
       ? (raw.symbol as SymbolCode)
       : DEFAULT_SPIKE_CONFIG.symbol,
+    direction: (['auto', 'buy', 'sell'] as const).includes(raw.direction as never)
+      ? (raw.direction as SpikeHunterConfig['direction'])
+      : DEFAULT_SPIKE_CONFIG.direction,
     stake: num(raw.stake, DEFAULT_SPIKE_CONFIG.stake, 0.01, 100),
     stopLossTicks: num(raw.stopLossTicks, DEFAULT_SPIKE_CONFIG.stopLossTicks, 1, 500),
     spikeThresholdPips: num(raw.spikeThresholdPips, DEFAULT_SPIKE_CONFIG.spikeThresholdPips, 1, 500),
     breakevenTicks: num(raw.breakevenTicks, DEFAULT_SPIKE_CONFIG.breakevenTicks, 0, 500),
     maxConcurrentTrades: num(raw.maxConcurrentTrades, DEFAULT_SPIKE_CONFIG.maxConcurrentTrades, 1, 10),
+    contractsPerSignal: num(raw.contractsPerSignal, DEFAULT_SPIKE_CONFIG.contractsPerSignal, 1, 10),
     zoneLookbackBars: num(raw.zoneLookbackBars, DEFAULT_SPIKE_CONFIG.zoneLookbackBars, 10, 300),
     zoneBufferPips: num(raw.zoneBufferPips, DEFAULT_SPIKE_CONFIG.zoneBufferPips, 1, 200),
     closeOnSpike: raw.closeOnSpike ?? DEFAULT_SPIKE_CONFIG.closeOnSpike,
@@ -193,6 +200,11 @@ export const useWorkstation = create<WorkstationState>((set, get) => {
   const persistConfig = (config: SpikeHunterConfig) => saveJSON('strategy1', config);
   const persistRisk = (risk: RiskLimits) => saveJSON('risk', risk);
   const persistUi = (patch: Record<string, unknown>) => saveJSON('ui', { ...loadJSON('ui', {}), ...patch });
+  /** Deriv offers 1..x multipliers on these synthetics; 100 is the desk default. */
+  const sanitiseMultiplier = (value: unknown): number => {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.min(300, Math.max(1, Math.round(n))) : 100;
+  };
 
   return {
     status: 'idle',
@@ -217,6 +229,7 @@ export const useWorkstation = create<WorkstationState>((set, get) => {
     positions: [],
     closedTrades: [],
     risk: sanitiseRisk(loadJSON('risk', DEFAULT_RISK)),
+    multiplier: sanitiseMultiplier((loadJSON('ui', {}) as { multiplier?: number }).multiplier),
 
     strategyConfig: sanitiseConfig(loadJSON('strategy1', DEFAULT_SPIKE_CONFIG)),
     strategyEnabled: Boolean((loadJSON('ui', {}) as { strategyEnabled?: boolean }).strategyEnabled ?? false),
@@ -401,6 +414,7 @@ export const useWorkstation = create<WorkstationState>((set, get) => {
         getRisk: () => get().risk,
         getCurrency: () => get().currency,
         getAccountType: () => (get().session?.isVirtual ? 'demo' : 'real'),
+        getMultiplier: () => get().multiplier,
         getPositions: () => get().positions,
         getClosedTrades: () => get().closedTrades,
         onPositionOpened: (position) =>
@@ -571,6 +585,13 @@ export const useWorkstation = create<WorkstationState>((set, get) => {
       persistConfig(next);
     },
 
+    setMultiplier: (multiplier) => {
+      const next = sanitiseMultiplier(multiplier);
+      set({ multiplier: next });
+      persistUi({ multiplier: next });
+      pushLog('RISK', `Contract multiplier set to x${next} — applies to new entries only.`);
+    },
+
     updateRisk: (patch: Partial<RiskLimits>) => {
       const next = sanitiseRisk({ ...get().risk, ...patch });
       set({ risk: next });
@@ -599,18 +620,37 @@ export const useWorkstation = create<WorkstationState>((set, get) => {
       await manager.closeAll('KILL ALL — operator panic button');
     },
 
-    manualBuy: async (direction, stake) => {
+    manualBuy: async (direction, stake, contracts) => {
       if (!manager) return;
       const cfg = get().strategyConfig;
-      await manager.executeEntry({
-        symbol: cfg.symbol,
-        direction,
-        stake,
-        stopLossTicks: cfg.stopLossTicks,
-        takeProfitTicks: cfg.takeProfitTicks || undefined,
-        strategyId: 'manual',
-        reason: 'Manual order from ticket',
-      });
+      const count = Math.max(1, Math.round(contracts ?? cfg.contractsPerSignal));
+      const natural: 'BUY' | 'SELL' = cfg.symbol.startsWith('BOOM') ? 'BUY' : 'SELL';
+      const against = direction !== natural;
+
+      if (against) {
+        pushLog(
+          'RISK',
+          `Manual ${direction} on ${cfg.symbol} is against the ${natural === 'BUY' ? 'upward' : 'downward'} spike bias. Order is routed as requested and excluded from Strategy 1's spike statistics.`,
+        );
+      }
+
+      // Sequential like a strategy batch: contract ids are assigned one at a
+      // time and a rejection should stop the rest rather than spam the desk.
+      for (let i = 0; i < count; i += 1) {
+        const position = await manager.executeEntry({
+          symbol: cfg.symbol,
+          direction,
+          stake,
+          stopLossTicks: cfg.stopLossTicks,
+          takeProfitTicks: cfg.takeProfitTicks || undefined,
+          strategyId: 'manual',
+          reason: count > 1 ? `Manual order from ticket · ${i + 1}/${count}` : 'Manual order from ticket',
+          manualDirection: against,
+          multiplier: get().multiplier,
+        });
+        if (!position) break;
+      }
+      if (count > 1) pushLog('ORDER', `Manual ticket fired ${count} contract(s) of ${stake.toFixed(2)} ${get().currency}.`);
     },
   };
 });

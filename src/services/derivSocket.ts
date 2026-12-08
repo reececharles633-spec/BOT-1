@@ -756,15 +756,16 @@ export class DerivSocket {
 
   // ─────────────────────────────────────────────────────────────── trading ──
 
-  /** Build the contract plan that honours Boom/Crash direction rules. */
+  /**
+   * Build the contract plan for an order.
+   *
+   * Deriv lists both MULTUP and MULTDOWN on Boom and Crash — the "one direction
+   * only" rule was ours, not the exchange's. Direction selection therefore lives
+   * with the operator (Strategy 1 config or the manual ticket) and this method
+   * simply maps the chosen side to a contract type.
+   */
   static planFor(symbol: SymbolCode, direction: TradeDirection, multiplier = 100): ContractPlan {
-    const kind = INSTRUMENTS[symbol].kind;
-    const expected: TradeDirection = kind === 'boom' ? 'BUY' : 'SELL';
-    if (direction !== expected) {
-      throw new Error(
-        `${symbol} only accepts ${expected}${kind === 'boom' ? ' (Boom spikes up)' : ' (Crash spikes down)'}; refused ${direction}`,
-      );
-    }
+    if (!INSTRUMENTS[symbol]) throw new Error(`Unknown symbol ${symbol}`);
     return {
       contractType: CONTRACT_TYPES[direction],
       family: 'multiplier',
