@@ -121,6 +121,9 @@ export class StrategyManager {
     if (params.stake > risk.maxStakePerTrade) {
       return { ok: false, reason: `Stake ${params.stake} exceeds the ${risk.maxStakePerTrade} per-trade cap.` };
     }
+    // Per-strategy slots and the account-wide cap are separate limits: the
+    // strategy's own `maxConcurrentTrades` is enforced by the strategy, so a
+    // batch of contracts is checked against the account cap here.
     if (risk.maxOpenPositions > 0 && open.length >= risk.maxOpenPositions) {
       return { ok: false, reason: `Max open positions (${risk.maxOpenPositions}) reached.` };
     }
@@ -130,10 +133,18 @@ export class StrategyManager {
       return { ok: false, reason: `Daily loss cap of ${risk.maxDailyLoss} reached (${dailyPnl.toFixed(2)}).` };
     }
 
-    // Direction restriction is re-checked here so no strategy can bypass it.
-    const expected: TradeDirection = params.symbol.startsWith('BOOM') ? 'BUY' : 'SELL';
-    if (params.direction !== expected) {
-      return { ok: false, reason: `${params.symbol} only permits ${expected} orders.` };
+    // Direction is the operator's call.
+    //
+    // The exchange accepts both MULTUP and MULTDOWN on Boom and Crash alike, so
+    // locking the desk to one side was our restriction, not Deriv's. It is
+    // logged rather than blocked: trading against the spike means fighting the
+    // asymmetry Strategy 1 is built on, which the operator should see clearly.
+    const natural: TradeDirection = params.symbol.startsWith('BOOM') ? 'BUY' : 'SELL';
+    if (params.direction !== natural) {
+      this.opts.log(
+        'RISK',
+        `${params.direction} ${params.symbol} is against the ${natural === 'BUY' ? 'upward' : 'downward'} spike bias — routing anyway (operator choice).`,
+      );
     }
 
     if (open.some((p) => p.symbol === params.symbol && p.closing)) {
@@ -144,6 +155,9 @@ export class StrategyManager {
   }
 
   async executeEntry(params: EntryParams): Promise<OpenPosition | null> {
+    // A batch opens contracts one at a time; this guard only stops two *ticks*
+    // racing each other into the same signal, which is what produced duplicate
+    // contracts before.
     const key = `${params.symbol}:${params.strategyId}`;
     if (this.inFlight.has(key)) {
       this.opts.log('RISK', `Duplicate entry suppressed for ${params.symbol}.`);
@@ -188,6 +202,8 @@ export class StrategyManager {
             : null,
         hardStopPrice: DerivSocket.stopPriceFor(proposal.spot, params.direction, params.stopLossTicks),
         strategyId: params.strategyId,
+        multiplier,
+        manualDirection: params.manualDirection ?? false,
       };
 
       this.opts.onPositionOpened(enriched);
@@ -325,6 +341,7 @@ export class StrategyManager {
         return { allowed: true };
       },
       now: () => Date.now(),
+      getMultiplier: () => this.opts.getMultiplier?.() ?? 100,
     };
   }
 }

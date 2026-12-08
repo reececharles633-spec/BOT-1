@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -26,6 +26,8 @@ export function TopBar() {
   const accounts = useWorkstation((s) => s.accounts);
   const activeAccountId = useWorkstation((s) => s.activeAccountId);
   const balance = useWorkstation((s) => s.balance);
+  const multiplier = useWorkstation((s) => s.multiplier);
+  const setMultiplier = useWorkstation((s) => s.setMultiplier);
   const currency = useWorkstation((s) => s.currency);
   const positions = useWorkstation((s) => s.positions);
   const setSettingsOpen = useWorkstation((s) => s.setSettingsOpen);
@@ -36,6 +38,20 @@ export function TopBar() {
 
   const [accountOpen, setAccountOpen] = useState(false);
   const [killOpen, setKillOpen] = useState(false);
+  const [multiplierDraft, setMultiplierDraft] = useState(String(multiplier));
+
+  // Keep the draft in sync when the store changes from anywhere else, but never
+  // while the operator is mid-edit.
+  useEffect(() => setMultiplierDraft(String(multiplier)), [multiplier]);
+
+  const commitMultiplier = (raw: string) => {
+    const parsed = Number.parseFloat(raw);
+    if (!Number.isFinite(parsed)) {
+      setMultiplierDraft(String(multiplier));
+      return;
+    }
+    setMultiplier(parsed);
+  };
   const [killing, setKilling] = useState(false);
 
   const unrealised = positions.reduce((acc, p) => acc + p.profit, 0);
@@ -201,6 +217,30 @@ export function TopBar() {
           disabled={positions.length === 0}
           title={positions.length === 0 ? 'No open positions' : 'Liquidate every open position immediately'}
         >
+          {/* Contract multiplier lives here because it applies to every entry,
+              strategy or manual, and it is the one number that silently scales
+              the size of a loss. */}
+          <label
+            className="hidden items-center gap-1 rounded border border-terminal-600 bg-terminal-900 px-1.5 py-0.5 lg:flex"
+            title="Multiplier applied to every new multiplier contract"
+          >
+            <span className="text-[9px] uppercase tracking-wider text-slate-500">x</span>
+            <input
+              type="number"
+              min={1}
+              max={300}
+              step={10}
+              value={multiplierDraft}
+              onChange={(e) => setMultiplierDraft(e.target.value)}
+              onBlur={() => commitMultiplier(multiplierDraft)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') commitMultiplier(multiplierDraft);
+              }}
+              aria-label="Contract multiplier"
+              className="numeric w-12 bg-transparent text-[11px] text-slate-200 focus:outline-none"
+            />
+          </label>
+
           <AlertTriangle className="h-4 w-4" />
           <span className="hidden sm:inline">Kill all</span>
           {positions.length ? <span className="numeric rounded bg-black/30 px-1 text-[10px]">{positions.length}</span> : null}

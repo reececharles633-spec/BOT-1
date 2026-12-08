@@ -201,18 +201,47 @@ describe('in-browser simulator transport', () => {
     expect(harness.closed[0].closeReason).toContain('browser transport close');
   });
 
-  it('still enforces the Boom/Crash direction rule', async () => {
+  it('routes a counter-direction order but warns that it fights the spike', async () => {
+    // Boom/Crash both accept MULTUP and MULTDOWN. Refusing one side was our
+    // restriction, not the exchange's, so it is routed — with a clear warning.
     harness = await build();
     const result = await harness.manager.executeEntry({
       symbol: 'BOOM1000',
       direction: 'SELL',
       stake: 0.5,
       stopLossTicks: 10,
-      strategyId: 'test',
-      reason: 'illegal',
+      strategyId: 'manual',
+      reason: 'operator fade',
+      manualDirection: true,
     });
-    expect(result).toBeNull();
-    expect(harness.logs.some((l) => l.includes('only permits BUY'))).toBe(true);
+    expect(result).not.toBeNull();
+    expect(result!.direction).toBe('SELL');
+    expect(result!.contractType).toBe('MULTDOWN');
+    expect(harness.logs.some((l) => l.includes('against the') && l.includes('spike bias'))).toBe(true);
+    expect(harness.logs.some((l) => l.includes('only permits'))).toBe(false);
+  });
+
+  it('opens a batch of contracts for one signal', async () => {
+    harness = await build({ maxOpenPositions: 10 });
+    harness.socket.subscribeTicks('BOOM1000');
+    const manager = harness.manager;
+
+    // Simulate one signal firing three contracts, mirroring enterBatch.
+    for (let i = 0; i < 3; i += 1) {
+      const position = await manager.executeEntry({
+        symbol: 'BOOM1000',
+        direction: 'BUY',
+        stake: 0.5,
+        stopLossTicks: 10,
+        strategyId: 'strategy-1',
+        reason: `batch ${i + 1}/3`,
+      });
+      expect(position).not.toBeNull();
+    }
+    expect(harness.positions).toHaveLength(3);
+    // Every contract is independent and carries its own stop.
+    expect(new Set(harness.positions.map((p) => p.contractId)).size).toBe(3);
+    expect(harness.positions.every((p) => p.hardStopPrice! < p.entrySpot)).toBe(true);
   });
 
   it('drives the strategy to a non-idle state on real structure', async () => {
@@ -274,5 +303,60 @@ describe('in-browser simulator transport', () => {
     expect(result).toBeNull();
     expect(harness.logs.some((l) => l.includes('exceeds the'))).toBe(true);
     expect(harness.positions).toHaveLength(0);
+  });
+});
+
+describe('strategy direction and batch sizing', () => {
+  it('honours an explicit sell on Boom and blocks spike exits for it', async () => {
+    harness = await build();
+    const strategy = harness.manager.get<SpikeHunterStrategy>('strategy-1')!;
+    strategy.updateConfig({ direction: 'sell' });
+
+    // The configured side wins over the instrument bias…
+    expect(strategy.allowedDirection()).toBe('SELL');
+    // …and the strategy knows it is no longer on the spike side.
+    expect(strategy.usesNaturalBias()).toBe(false);
+
+    strategy.updateConfig({ direction: 'auto' });
+    expect(strategy.allowedDirection()).toBe('BUY');
+    expect(strategy.usesNaturalBias()).toBe(true);
+  });
+
+  it('treats a manually-taken counter-direction position as untouchable by spike rules', async () => {
+    harness = await build();
+    harness.socket.subscribeTicks('BOOM1000');
+    const strategy = harness.manager.get<SpikeHunterStrategy>('strategy-1')!;
+    strategy.enabled = true;
+
+    const manual = await harness.manager.executeEntry({
+      symbol: 'BOOM1000',
+      direction: 'SELL',
+      stake: 0.5,
+      stopLossTicks: 10,
+      strategyId: 'manual',
+      reason: 'operator fade',
+      manualDirection: true,
+    });
+    expect(manual).not.toBeNull();
+
+    // The strategy's own management pass must leave it alone.
+    await strategy.manageOpenTrades();
+    expect(harness.positions).toHaveLength(1);
+    expect(harness.positions[0].manualDirection).toBe(true);
+  });
+
+  it('opens the configured number of contracts per signal', async () => {
+    harness = await build({ maxOpenPositions: 10 });
+    harness.socket.subscribeTicks('BOOM1000');
+    const strategy = harness.manager.get<SpikeHunterStrategy>('strategy-1')!;
+    strategy.updateConfig({ contractsPerSignal: 2, maxConcurrentTrades: 4 });
+    strategy.enabled = true;
+
+    // Drive a batch the way a confirmed setup does.
+    await (strategy as unknown as { enterBatch: (n: number, r: string) => Promise<void> }).enterBatch(2, 'test signal');
+    expect(harness.positions).toHaveLength(2);
+    // Both are real contracts with their own stops and the same side.
+    expect(harness.positions.every((p) => p.hardStopPrice! < p.entrySpot)).toBe(true);
+    expect(new Set(harness.positions.map((p) => p.contractId)).size).toBe(2);
   });
 });

@@ -31,7 +31,7 @@
  *  45-second cooldown elapses in market time rather than in the microseconds it
  *  takes to crunch the next tick.
  */
-import { SpikeHunterStrategy } from '@/strategies/Strategy1_SpikeHunter';
+import { SpikeHunterStrategy, buildStructureZones, resolveDirection } from '@/strategies/Strategy1_SpikeHunter';
 import type { SpikeHunterConfig } from '@/strategies/Strategy1_SpikeHunter';
 import type { MarketState, StrategyContext } from '@/types/strategy';
 import type { ClosedTrade, OpenPosition, RiskLimits, TradeDirection } from '@/types/trading';
@@ -49,7 +49,7 @@ import type {
   EquityPoint,
 } from '@/types/backtest';
 import { multiplierPnl, roundTripCommission } from '@/lib/multiplier';
-import { buildZones, findSwings, pointsToPrice, priceDeltaToPoints, roundTo } from '@/lib/indicators';
+import { findSwings, pointsToPrice, priceDeltaToPoints, roundTo } from '@/lib/indicators';
 
 /** Candles retained per timeframe (matches the live store). */
 const CANDLE_LIMIT = 500;
@@ -157,7 +157,9 @@ export async function runBacktest(
 
   const risk: RiskLimits = {
     maxStakePerTrade: Math.max(config.stake * 20, 1000),
-    maxOpenPositions: Math.max(config.maxConcurrentTrades, 1) * 4,
+    // Headroom for the full batch: one signal can open `contractsPerSignal`
+    // contracts, and the strategy's own `maxConcurrentTrades` is the real cap.
+    maxOpenPositions: Math.max(config.maxConcurrentTrades, 1) + Math.max(config.contractsPerSignal ?? 1, 1),
     maxDailyLoss: options.maxDailyLoss,
     tradingHalted: false,
     allowRealTrading: true, // a replay never touches real money
@@ -189,6 +191,7 @@ export async function runBacktest(
     stopLossTicks: number;
     strategyId: string;
     reason: string;
+    manualDirection?: boolean;
   }): OpenPosition | null => {
     const tick = currentTick;
     if (!tick) return null;
@@ -201,6 +204,9 @@ export async function runBacktest(
       blockedReasons.add(`Stake ${stake} exceeded the per-trade cap.`);
       return null;
     }
+    // Slot accounting is per strategy, exactly like live. A batch of contracts
+    // fills one after another and each one consumes a slot, so a 3-contract
+    // signal needs 3 free slots (or fills as many as are left).
     const owned = book.positions.filter((p) => p.strategyId === params.strategyId);
     if (owned.length >= Math.max(1, config.maxConcurrentTrades)) return null;
 
@@ -230,6 +236,7 @@ export async function runBacktest(
       peakFavourable: 0,
       closing: false,
       simulated: true,
+      manualDirection: params.manualDirection ?? false,
       entryIndex: tick.index,
       maxAdverse: 0,
       maxFavourable: 0,
@@ -505,10 +512,17 @@ export function deriveZones(
   const window = source.slice(-config.zoneLookbackBars);
   const swings = findSwings(window, 2);
   const buffer = pointsToPrice(config.zoneBufferPips, INSTRUMENTS[symbol].pipSize);
-  const zones = buildZones(swings, { tolerance: buffer * 1.5, buffer, timeframe, limit: 8 }).filter(
-    (z) => z.touches >= config.minZoneTouches,
-  );
-  const wanted: Zone['kind'] = INSTRUMENTS[symbol].kind === 'boom' ? 'support' : 'resistance';
+  // One implementation shared with the live strategy, so the replay cannot
+  // disagree with it about which levels exist.
+  const zones = buildStructureZones(swings, window, {
+    buffer,
+    pipSize: INSTRUMENTS[symbol].pipSize,
+    timeframe,
+    minZoneTouches: config.minZoneTouches,
+  });
+  // Same rule as the live strategy: the zone side follows the traded direction,
+  // so a fade (selling Boom) hunts resistance rather than support.
+  const wanted: Zone['kind'] = resolveDirection(symbol, config.direction ?? 'auto') === 'BUY' ? 'support' : 'resistance';
   return zones.filter((z) => z.kind === wanted);
 }
 

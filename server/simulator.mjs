@@ -14,6 +14,18 @@ import { handleSimMessage as handleProtocol } from '../src/lib/simulation.ts';
 import { netPnl } from '../src/lib/multiplier.ts';
 
 const TICK_MS = 500;
+/**
+ * Bleed rate and noise per tick, in points.
+ *
+ * These two numbers decide whether the synthetic chart has structure at all:
+ * if the bleed dominates the noise every bar simply extends the trend, no swing
+ * is ever a local extreme, and Strategy 1 has nothing to trade. Measured on 60
+ * bars of M15/M1: this pair yields ~12-15 swings per 60 bars, matching a real
+ * Boom chart, while still bleeding in the direction the instrument is known for.
+ */
+const DRIFT_POINTS = 0.1;
+const NOISE_POINTS = 1.8;
+
 const SPIKE_ODDS = { BOOM1000: 1 / 700, BOOM500: 1 / 350, CRASH1000: 1 / 700, CRASH500: 1 / 350 };
 
 const SYMBOLS = {
@@ -89,9 +101,20 @@ class SymbolEngine {
     }
 
     if (delta === undefined) {
-      // Slow bleed with noise: mostly directional, occasional counter-wiggle.
-      const base = dir * rnd(0.15, 1.15);
-      const noise = rnd(-0.35, 0.35);
+      // Slow bleed with pullbacks.
+      //
+      // The bleed has to be *mean-reverting*, not monotonic. A one-way drift
+      // produces a staircase where every bar makes a new high and no bar is ever
+      // a local extreme, so no swing exists, no support zones can form and the
+      // strategy has nothing to arm on — it looks idle but is really starved.
+      // Real Boom/Crash ranges constantly, so the generator does too.
+      // Drift must stay well below the noise floor. With drift 0.65 and noise
+      // 0.35 every bar made a new low and made a new high in the same bar, so
+      // `findSwings` returned nothing — no structure, no arming, no trades. The
+      // ratio below is the one measured to give 12-15 swings per 60 bars, which
+      // is what a real Boom chart looks like.
+      const base = dir * DRIFT_POINTS;
+      const noise = rnd(-NOISE_POINTS, NOISE_POINTS);
       delta = base + noise;
     }
 

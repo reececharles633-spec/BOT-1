@@ -77,7 +77,16 @@ export function ConfigPanel() {
   const instrument = INSTRUMENTS[config.symbol];
   const stateStyle = STATE_STYLES[status?.state ?? 'IDLE'];
   const isBoom = instrument.kind === 'boom';
-  const manualDirection = isBoom ? 'BUY' : 'SELL';
+  const naturalDirection: 'BUY' | 'SELL' = isBoom ? 'BUY' : 'SELL';
+  // `auto` follows the instrument's spike; buy/sell override it outright.
+  const activeDirection: 'BUY' | 'SELL' =
+    config.direction === 'buy' ? 'BUY' : config.direction === 'sell' ? 'SELL' : naturalDirection;
+  const fading = activeDirection !== naturalDirection;
+  const [manualDirection, setManualDirection] = useState<'BUY' | 'SELL'>(activeDirection);
+
+  // Keep the ticket pointing at the configured side unless the operator has
+  // deliberately chosen the other one for a one-off.
+  useEffect(() => setManualDirection(activeDirection), [activeDirection]);
   const atCapacity = positions.length >= Math.max(1, risk.maxOpenPositions);
   const stakeTooHigh = config.stake > risk.maxStakePerTrade;
 
@@ -162,14 +171,48 @@ export function ConfigPanel() {
             >
               {SYMBOL_CODES.map((code) => (
                 <option key={code} value={code}>
-                  {INSTRUMENTS[code].label} — {INSTRUMENTS[code].kind === 'boom' ? 'BUY only' : 'SELL only'}
+                  {INSTRUMENTS[code].label} — spikes {INSTRUMENTS[code].kind === 'boom' ? 'up' : 'down'}
                 </option>
               ))}
             </select>
             <span className="field-hint">
-              Direction is locked: {isBoom ? 'Boom spikes up, so only MULTUP/BUY is routed.' : 'Crash spikes down, so only MULTDOWN/SELL is routed.'}
+              {instrument.label} drifts {isBoom ? 'down' : 'up'} and spikes {isBoom ? 'up' : 'down'} — Strategy 1's edge is {naturalDirection}.
             </span>
           </label>
+
+          {/* ── direction ─────────────────────────────────────────────── */}
+          <div className="col-span-2">
+            <span className="field-label">Direction</span>
+            <div className="mt-1 grid grid-cols-3 gap-1 rounded-md border border-terminal-700 bg-terminal-950 p-1">
+              {([
+                { value: 'auto', label: 'Auto', hint: naturalDirection },
+                { value: 'buy', label: 'Buy', hint: 'BUY' },
+                { value: 'sell', label: 'Sell', hint: 'SELL' },
+              ] as const).map((option) => (
+                <button
+                  key={option.value}
+                  onClick={() => update({ direction: option.value })}
+                  aria-pressed={config.direction === option.value}
+                  className={cn(
+                    'rounded px-1.5 py-1 text-[11px] font-semibold transition-colors',
+                    config.direction === option.value
+                      ? 'bg-accent/20 text-accent ring-1 ring-accent/40'
+                      : 'text-slate-400 hover:bg-terminal-800 hover:text-slate-200',
+                  )}
+                >
+                  {option.label}
+                  <span className="ml-1 text-[9px] font-normal opacity-70">
+                    {option.value === 'auto' ? option.hint : option.hint}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <p className={cn('mt-1 text-[10px] leading-relaxed', fading ? 'text-amberish' : 'text-slate-500')}>
+              {fading
+                ? `You are fading ${instrument.label}: ${activeDirection === 'BUY' ? 'buying' : 'selling'} against the ${isBoom ? 'upward' : 'downward'} spike. Entries are routed, but the spike exit and spike statistics only apply on the ${naturalDirection} side.`
+                : `Trading with the spike: ${activeDirection === 'BUY' ? 'buying' : 'selling'} into structure and exiting on the ${isBoom ? 'upward' : 'downward'} spike.`}
+            </p>
+          </div>
 
           <NumberField
             label="Stake"
@@ -223,6 +266,16 @@ export function ConfigPanel() {
             step={1}
             onChange={(v) => update({ maxConcurrentTrades: v })}
             hint={`Risk cap: ${risk.maxOpenPositions || '∞'}`}
+          />
+
+          <NumberField
+            label="Contracts / signal"
+            value={config.contractsPerSignal}
+            min={1}
+            max={10}
+            step={1}
+            onChange={(v) => update({ contractsPerSignal: v })}
+            hint={`Opens ${config.contractsPerSignal} at once`}
           />
 
           <NumberField
@@ -352,9 +405,30 @@ export function ConfigPanel() {
 
         {/* ── manual ticket ─────────────────────────────────────────────── */}
         <div className="rounded-md border border-terminal-700 bg-terminal-850/40 p-2.5">
-          <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-500">Manual order</div>
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Manual order</span>
+            <div className="flex items-center gap-1 rounded border border-terminal-700 bg-terminal-950 p-0.5">
+              {(['BUY', 'SELL'] as const).map((side) => (
+                <button
+                  key={side}
+                  onClick={() => setManualDirection(side)}
+                  aria-pressed={manualDirection === side}
+                  className={cn(
+                    'rounded px-1.5 py-0.5 text-[10px] font-bold transition-colors',
+                    manualDirection === side
+                      ? side === 'BUY'
+                        ? 'bg-bull/20 text-bull'
+                        : 'bg-bear/20 text-bear'
+                      : 'text-slate-500 hover:text-slate-300',
+                  )}
+                >
+                  {side}
+                </button>
+              ))}
+            </div>
+          </div>
           <Button
-            variant={isBoom ? 'bull' : 'bear'}
+            variant={manualDirection === 'BUY' ? 'bull' : 'bear'}
             size="sm"
             className="w-full"
             loading={placing}
@@ -362,14 +436,15 @@ export function ConfigPanel() {
             onClick={async () => {
               setPlacing(true);
               try {
-                await manualBuy(manualDirection, config.stake);
+                await manualBuy(manualDirection, config.stake, config.contractsPerSignal);
               } finally {
                 setPlacing(false);
               }
             }}
           >
-            {isBoom ? <ArrowUpRight className="h-3.5 w-3.5" /> : <ArrowDownRight className="h-3.5 w-3.5" />}
+            {manualDirection === 'BUY' ? <ArrowUpRight className="h-3.5 w-3.5" /> : <ArrowDownRight className="h-3.5 w-3.5" />}
             {manualDirection} {config.stake.toFixed(2)} {currency}
+            {config.contractsPerSignal > 1 ? <span className="ml-1 opacity-80">×{config.contractsPerSignal}</span> : null}
           </Button>
           <div className="mt-1 text-[10px] text-slate-600">
             {!session
@@ -380,8 +455,13 @@ export function ConfigPanel() {
                   ? 'Max open positions reached'
                   : risk.tradingHalted
                     ? 'Entries halted by risk control'
-                    : `Market order · SL ${config.stopLossTicks} pts`}
+                    : `${config.contractsPerSignal > 1 ? `${config.contractsPerSignal} contracts · ` : ''}Market order · SL ${config.stopLossTicks} pts`}
           </div>
+          {manualDirection !== naturalDirection ? (
+            <div className="mt-1 text-[10px] leading-relaxed text-amberish/80">
+              Against the spike bias — routed as requested, excluded from Strategy 1's spike stats.
+            </div>
+          ) : null}
         </div>
 
         {/* ── strategy 2 placeholder ────────────────────────────────────── */}

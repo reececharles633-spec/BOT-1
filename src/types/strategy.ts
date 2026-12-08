@@ -45,6 +45,8 @@ export interface StrategyContext {
   getClosedTrades(): ClosedTrade[];
   isTradingAllowed(): { allowed: boolean; reason?: string };
   now(): number;
+  /** Multiplier scale for contracts opened by this strategy (default 100). */
+  getMultiplier?(): number;
 }
 
 /**

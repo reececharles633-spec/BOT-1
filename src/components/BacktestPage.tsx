@@ -156,6 +156,14 @@ export function BacktestPage({ onBackToLive }: { onBackToLive: () => void }) {
   }, [shownTicks, timeframe]);
 
   const instrument = INSTRUMENTS[strategyConfig.symbol];
+  const naturalDirection: 'BUY' | 'SELL' = instrument.kind === 'boom' ? 'BUY' : 'SELL';
+  // The direction the replay will actually use, including a fade override.
+  const testedDirection: 'BUY' | 'SELL' =
+    strategyConfig.direction === 'buy'
+      ? 'BUY'
+      : strategyConfig.direction === 'sell'
+        ? 'SELL'
+        : naturalDirection;
   const metrics = shown?.metrics;
 
   return (
@@ -173,8 +181,14 @@ export function BacktestPage({ onBackToLive }: { onBackToLive: () => void }) {
             <Activity className="h-4 w-4 text-accent" />
             Strategy backtest
           </span>
-          <span className="chip border-accent/30 bg-accent/10 text-accent">
-            {instrument.label} · {instrument.kind === 'boom' ? 'BUY only' : 'SELL only'}
+          <span
+            className={cn(
+              'chip',
+              testedDirection === 'BUY' ? 'border-bull/40 bg-bull/10 text-bull' : 'border-bear/40 bg-bear/10 text-bear',
+            )}
+          >
+            {instrument.label} · {testedDirection}
+            {testedDirection !== naturalDirection ? ' (fade)' : ''}
           </span>
           {shown ? (
             <span className="chip border-terminal-600 text-slate-400">
@@ -308,7 +322,9 @@ export function BacktestPage({ onBackToLive }: { onBackToLive: () => void }) {
                 <Row label="Stop loss" value={`${strategyConfig.stopLossTicks} pts`} />
                 <Row label="Spike" value={`${strategyConfig.spikeThresholdPips} pts`} />
                 <Row label="Breakeven" value={`${strategyConfig.breakevenTicks} pts`} />
+                <Row label="Direction" value={testedDirection + (testedDirection !== naturalDirection ? ' (fade)' : '')} />
                 <Row label="Max concurrent" value={String(strategyConfig.maxConcurrentTrades)} />
+                <Row label="Per signal" value={`${strategyConfig.contractsPerSignal} contract(s)`} />
                 <Row label="Lookback" value={`${strategyConfig.zoneLookbackBars} bars`} />
                 <Row label="Zone buffer" value={`${strategyConfig.zoneBufferPips} pts`} />
                 <Row label="Cooldown" value={`${strategyConfig.cooldownSeconds}s`} />

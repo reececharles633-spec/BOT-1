@@ -55,8 +55,11 @@ export function Chart({ symbol, timeframe, candles, positions, closedTrades, onS
   // position writes — that was the main source of jank while price streamed in.
   const lastTick = useWorkstation((s) => s.lastTick);
   const tickRatePerMin = useWorkstation((s) => s.tickRatePerMin);
+  const strategySide = useWorkstation((s) => s.strategyConfig.direction);
 
   const instrument = INSTRUMENTS[symbol];
+  const strategyDirection: 'BUY' | 'SELL' =
+    strategySide === 'buy' ? 'BUY' : strategySide === 'sell' ? 'SELL' : instrument.kind === 'boom' ? 'BUY' : 'SELL';
 
   // ── create chart once ────────────────────────────────────────────────────
   useEffect(() => {
@@ -312,8 +315,15 @@ export function Chart({ symbol, timeframe, candles, positions, closedTrades, onS
             ))}
           </select>
 
-          <span className={cn('chip', instrument.kind === 'boom' ? 'border-bull/40 bg-bull/10 text-bull' : 'border-bear/40 bg-bear/10 text-bear')}>
-            {instrument.kind === 'boom' ? 'BOOM' : 'CRASH'} · {instrument.kind === 'boom' ? 'BUY ONLY' : 'SELL ONLY'}
+          <span
+            className={cn(
+              'chip',
+              strategyDirection === 'BUY' ? 'border-bull/40 bg-bull/10 text-bull' : 'border-bear/40 bg-bear/10 text-bear',
+            )}
+            title={`Strategy 1 is set to ${strategyDirection}. ${instrument.kind === 'boom' ? 'Boom' : 'Crash'} spikes ${instrument.kind === 'boom' ? 'up' : 'down'}.`}
+          >
+            {instrument.kind === 'boom' ? 'BOOM' : 'CRASH'} · {strategyDirection}
+            {strategyDirection !== (instrument.kind === 'boom' ? 'BUY' : 'SELL') ? ' (fade)' : ''}
           </span>
 
           <div className="flex overflow-hidden rounded border border-terminal-600">
