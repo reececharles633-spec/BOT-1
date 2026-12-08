@@ -10,6 +10,8 @@
  * modelled statistically (slow bleed + rare asymmetric spike).
  */
 
+import { handleSimMessage as handleProtocol } from '../src/lib/simulation.ts';
+
 const TICK_MS = 500;
 const SPIKE_ODDS = { BOOM1000: 1 / 700, BOOM500: 1 / 350, CRASH1000: 1 / 700, CRASH500: 1 / 350 };
 
@@ -265,281 +267,64 @@ export class Simulator {
   }
 }
 
-/** Handle one parsed protocol message from a browser client. */
+
+/**
+ * Adapt a `SimSession` to the shared protocol handler. The handler itself lives
+ * in `src/lib/simulation.ts` so the Node and in-browser simulators cannot drift.
+ */
 export function handleSimMessage(sim, session, msg) {
-  /** Correlated reply to the request currently being handled. */
-  const reply = (payload) => session.send(payload, msg);
+  handleProtocol(sessionAdapter(sim, session), msg);
+}
 
-  if (msg.ping) {
-    reply({ msg_type: 'ping', ping: 'pong' });
-    return;
-  }
-
-  if (msg.authorize) {
-    const token = String(msg.authorize);
-    session.authorized = true;
-    // Deterministic demo account derived from the token so reloads are stable.
-    const isReal = /^cr/i.test(token);
-    const loginid = isReal ? 'CR' + String(token.length).padStart(3, '0') + '441' : 'VRTC' + (100000 + (token.length * 7919) % 899999);
-    session.loginid = loginid;
-    session.balance = isReal ? 4500 : 10000;
-    session.currency = 'USD';
-    session.isVirtual = !isReal;
-
-    reply({
-      msg_type: 'authorize',
-      authorize: {
-        loginid,
-        user_id: 4242,
-        email: 'simulator@local',
-        fullname: 'Simulator Session',
-        currency: 'USD',
-        balance: session.balance,
-        is_virtual: isReal ? 0 : 1,
-        scopes: ['read', 'trade'],
-        landing_company_name: isReal ? 'svg' : 'virtual',
-        account_list: [
-          {
-            loginid,
-            currency: 'USD',
-            is_virtual: isReal ? 0 : 1,
-            is_disabled: 0,
-            account_type: isReal ? 'trading' : 'virtual',
-            account_category: isReal ? 'trading' : 'wallet',
-          },
-        ],
-      },
-    });
-    return;
-  }
-
-  if (msg.balance) {
-    if (!session.authorized) return session.error(401, 'Please log in', msg);
-    session.subscriptions.balance = true;
-    reply({
-      msg_type: 'balance',
-      balance: { balance: round(session.balance, 2), currency: session.currency, loginid: session.loginid },
-      subscription: msg.subscribe ? { id: `sim-balance-${session.id}` } : undefined,
-    });
-    return;
-  }
-
-  if (msg.ticks) {
-    const code = msg.ticks;
-    if (!sim.engines.has(code)) return session.error('InvalidSymbol', `Unknown symbol ${code}`, msg);
-    session.subscriptions.ticks.add(code);
-    const engine = sim.engines.get(code);
-    // Acknowledge the subscription so the client can correlate it...
-    reply({ msg_type: 'tick', subscription: { id: `sim-ticks-${code}-${session.id}` }, tick: undefined });
-    // ...then stream a short backlog so the UI paints immediately.
-    for (const t of engine.history.slice(-30)) {
-      session.send({
-        msg_type: 'tick',
-        tick: { epoch: t.epoch, quote: t.quote, symbol: code },
-        subscription: { id: `sim-ticks-${code}-${session.id}` },
-      });
-    }
-    return;
-  }
-
-  if (msg.forget) {
-    session.subscriptions.ticks.clear();
-    session.subscriptions.contracts.clear();
-    session.subscriptions.allContracts = false;
-    reply({ msg_type: 'forget', forget: msg.forget });
-    return;
-  }
-
-  if (msg.ticks_history) {
-    const code = msg.ticks_history;
-    const engine = sim.engines.get(code);
-    if (!engine) return session.error('InvalidSymbol', `Unknown symbol ${code}`, msg);
-    const granularity = Number(msg.granularity || 60);
-    const count = Number(msg.count || 120);
-    if (msg.style === 'candles') {
-      reply({ msg_type: 'candles', candles: engine.candles(granularity, count) });
-    } else {
-      reply({
-        msg_type: 'history',
-        history: {
-          prices: engine.history.slice(-count).map((t) => t.quote),
-          times: engine.history.slice(-count).map((t) => t.epoch),
-        },
-      });
-    }
-    return;
-  }
-
-  if (msg.proposal) {
-    if (!session.authorized) return session.error(401, 'Please log in', msg);
-    const engine = sim.engines.get(msg.symbol);
-    if (!engine) return session.error('InvalidSymbol', `Unknown symbol ${msg.symbol}`, msg);
-    const amount = Number(msg.amount);
-    if (!amount || amount <= 0) return session.error('InputValidationFailed', 'Invalid stake', msg);
-    if (msg.contract_type !== 'MULTUP' && msg.contract_type !== 'MULTDOWN') {
-      return session.error('ContractCreationFailure', 'Simulator supports multiplier contracts only', msg);
-    }
-    const id = `sim-prop-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-    session.proposals.set(id, {
-      id,
-      amount,
-      symbol: msg.symbol,
-      contractType: msg.contract_type,
-      multiplier: Number(msg.multiplier || 100),
-      spot: engine.current,
-      limitOrder: msg.limit_order || {},
-    });
-    reply({
-      msg_type: 'proposal',
-      proposal: {
-        id,
-        ask_price: amount,
-        payout: round(amount * 1.05, 2),
-        spot: engine.current,
-        spot_time: Math.floor(Date.now() / 1000),
-        commission: round(amount * 0.005, 2),
-        longcode: `Simulated ${msg.contract_type} ${msg.symbol} x${msg.multiplier}`,
-      },
-    });
-    return;
-  }
-
-  if (msg.buy) {
-    if (!session.authorized) return session.error(401, 'Please log in', msg);
-    const proposal = session.proposals.get(msg.buy);
-    if (!proposal) return session.error('ContractBuyValidationError', 'Unknown proposal', msg);
-    if (session.balance < proposal.amount) return session.error('InsufficientBalance', 'Not enough balance', msg);
-
-    const contractId = 1092837400 + session.contractSeq++;
-    const direction = proposal.contractType === 'MULTUP' ? 'BUY' : 'SELL';
-    const contract = {
-      id: contractId,
-      symbol: proposal.symbol,
-      contractType: proposal.contractType,
-      direction,
-      stake: proposal.amount,
-      entrySpot: proposal.spot,
-      currentSpot: proposal.spot,
-      multiplier: proposal.multiplier,
-      profit: 0,
-      openedAt: Date.now(),
-      longcode: proposal.longcode || `Sim ${proposal.contractType} ${proposal.symbol}`,
-      stopLossPrice: null,
-      takeProfitPrice: null,
-    };
-
-    const lo = proposal.limitOrder || {};
-    if (lo.stop_loss) {
-      contract.stopLossPrice = round(direction === 'BUY' ? proposal.spot - lo.stop_loss : proposal.spot + lo.stop_loss, 4);
-    }
-    if (lo.take_profit) {
-      contract.takeProfitPrice = round(direction === 'BUY' ? proposal.spot + lo.take_profit : proposal.spot - lo.take_profit, 4);
-    }
-
-    session.balance = round(session.balance - proposal.amount, 2);
-    session.contracts.set(contractId, contract);
-    session.proposals.delete(msg.buy);
-    // The buyer is automatically subscribed to their own contract's P/L,
-    // matching Deriv's behaviour for the buying connection.
-    session.subscriptions.contracts.add(contractId);
-
-    reply({
-      msg_type: 'buy',
-      buy: {
-        contract_id: contractId,
-        buy_price: proposal.amount,
-        payout: round(proposal.amount * 1.05, 2),
-        longcode: contract.longcode,
-        start_time: Math.floor(Date.now() / 1000),
-        balance_after: session.balance,
-      },
-    });
-    session.send({
-      msg_type: 'proposal_open_contract',
-      proposal_open_contract: sim.contractWire(contract, false),
-      subscription: { id: `sim-contract-${contractId}` },
-    });
-    session.send({
-      msg_type: 'balance',
-      balance: { balance: session.balance, currency: session.currency, loginid: session.loginid },
-      subscription: { id: `sim-balance-${session.id}` },
-    });
-    return;
-  }
-
-  if (msg.proposal_open_contract) {
-    if (!session.authorized) return session.error(401, 'Please log in', msg);
-    if (msg.contract_id) {
-      const contract = session.contracts.get(Number(msg.contract_id));
-      if (!contract) return session.error('ContractNotFound', 'Unknown contract', msg);
-      session.subscriptions.contracts.add(contract.id);
-      reply({
-        msg_type: 'proposal_open_contract',
-        proposal_open_contract: sim.contractWire(contract, false),
-        subscription: { id: `sim-contract-${contract.id}` },
-      });
-    } else {
-      session.subscriptions.allContracts = Boolean(msg.subscribe);
-      const open = [...session.contracts.values()];
-      // Acknowledge even with no open contracts, so the client isn't left waiting.
-      reply({
-        msg_type: 'proposal_open_contract',
-        proposal_open_contract: open.length ? sim.contractWire(open[0], false) : { contract_id: 0 },
-        subscription: msg.subscribe ? { id: `sim-all-contracts-${session.id}` } : undefined,
-      });
-      for (const contract of open.slice(1)) {
-        session.send({
-          msg_type: 'proposal_open_contract',
-          proposal_open_contract: sim.contractWire(contract, false),
-          subscription: { id: `sim-contract-${contract.id}` },
-        });
-      }
-    }
-    return;
-  }
-
-  if (msg.sell) {
-    if (!session.authorized) return session.error(401, 'Please log in', msg);
-    const contract = session.contracts.get(Number(msg.sell));
-    if (!contract) return session.error('ContractNotFound', 'Unknown contract', msg);
-    session.balance = round(session.balance + contract.stake + contract.profit, 2);
-    // Reply to the sell *before* the settlement stream update, mirroring Deriv:
-    // the client's sell promise resolves first, then the settled contract pops.
-    reply({
-      msg_type: 'sell',
-      sell: {
-        sold_for: round(contract.stake + contract.profit, 2),
-        balance_after: session.balance,
-        transaction_id: Date.now(),
-        contract_id: contract.id,
-      },
-    });
-    sim.settle(session, contract, 'manual close');
-    session.send({
-      msg_type: 'balance',
-      balance: { balance: session.balance, currency: session.currency, loginid: session.loginid },
-      subscription: { id: `sim-balance-${session.id}` },
-    });
-    return;
-  }
-
-  if (msg.active_symbols) {
-    reply({
-      msg_type: 'active_symbols',
-      active_symbols: Object.entries(SYMBOLS).map(([symbol, meta]) => ({
-        symbol,
-        display_name: symbol,
-        market: 'synthetic_index',
-        submarket: 'random_index',
-        pip: meta.pip * 0.01,
-        exchange_is_open: 1,
-      })),
-    });
-    return;
-  }
-
-  // Unknown request: mirror Deriv's error envelope rather than going silent.
-  session.error('UnrecognisedRequest', `Simulator does not implement "${Object.keys(msg)[0]}"`, msg);
+/** Wrap a SimSession so it satisfies `SimSessionLike`. */
+function sessionAdapter(sim, session) {
+  return {
+    get isAuthorized() {
+      return session.authorized;
+    },
+    get activeLoginId() {
+      return session.loginid;
+    },
+    get currentBalance() {
+      return session.balance;
+    },
+    get currentCurrency() {
+      return session.currency;
+    },
+    subscriptionState: session.subscriptions,
+    contractStore: session.contracts,
+    proposalStore: session.proposals,
+    get nextContractId() {
+      return 1092837400 + session.contractSeq++;
+    },
+    setAuthorized(value) {
+      session.authorized = value;
+    },
+    setAccount(loginId, balance, currency) {
+      session.loginid = loginId;
+      session.balance = balance;
+      session.currency = currency;
+      session.isVirtual = !/^CR/i.test(loginId);
+    },
+    setBalance(value) {
+      session.balance = value;
+    },
+    engineFor(symbol) {
+      return sim.engines.get(symbol);
+    },
+    deliver(payload) {
+      session.send(payload);
+    },
+    contractWire(contract, settled) {
+      return sim.contractWire(contract, settled);
+    },
+    settle(contract, reason) {
+      return sim.settle(session, contract, reason);
+    },
+    error(code, message, echo) {
+      session.error(code, message, echo);
+    },
+  };
 }
 
 /** Deriv-style echo of the request, with secrets withheld. */

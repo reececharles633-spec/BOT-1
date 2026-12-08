@@ -16,7 +16,8 @@
     "test:integration": "vitest run",
     "verify:protocol": "node scripts/verify-protocol.mjs",
     "verify:proxy": "node scripts/verify-proxy.mjs",
-    "verify:all": "npm run typecheck && npm run verify:protocol && npm run verify:proxy && npm run test"
+    "verify:all": "npm run typecheck && npm run verify:protocol && npm run verify:proxy && npm run test",
+    "build:web": "vite build"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.3.4",

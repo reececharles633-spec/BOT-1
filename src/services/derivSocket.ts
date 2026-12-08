@@ -113,11 +113,29 @@ export interface DerivResponse {
   [key: string]: unknown;
 }
 
+/** The subset of the WebSocket API `DerivSocket` relies on. */
+export interface SocketLike {
+  readyState: number;
+  // Loosely typed on purpose: this must accept both the DOM `WebSocket` and the
+  // in-browser simulator shim, which never receive the same event objects.
+  onopen: ((ev: any) => void) | null;
+  onmessage: ((ev: any) => void) | null;
+  onclose: ((ev: { code: number; reason: string }) => void) | null;
+  onerror: ((ev: any) => void) | null;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+}
+
 export interface DerivSocketConfig {
   /** wss URL of the Deriv endpoint (direct mode) or the relay endpoint. */
   url: string;
   mode: TransportMode;
   appId?: string;
+  /**
+   * Supply the transport. Defaults to the platform `WebSocket`. Used to inject
+   * the in-browser simulator on hosts that cannot serve a WebSocket server.
+   */
+  socketFactory?: () => SocketLike;
   /** Milliseconds before a request is considered lost. */
   requestTimeoutMs?: number;
   /** Max reconnect attempts before giving up (0 = infinite). */
@@ -137,7 +155,7 @@ const CONTRACT_TYPES: Record<TradeDirection, ContractType> = {
 export class DerivSocket {
   readonly events = new Emitter<DerivEventMap>();
 
-  private ws: WebSocket | null = null;
+  private ws: SocketLike | null = null;
   private config: DerivSocketConfig;
   private reqId = 1;
   private pending = new Map<number, PendingRequest>();
@@ -186,6 +204,14 @@ export class DerivSocket {
     return this.config.mode;
   }
 
+  /**
+   * True whenever fills are synthetic. Used to badge positions and receipts so
+   * an operator can never mistake a simulated fill for a real one.
+   */
+  get isSimulatedTransport(): boolean {
+    return this.config.mode === 'simulator' || this.config.mode === 'browser-sim';
+  }
+
   get lastTick(): Tick | null {
     return this.lastTickBySymbol.get(this.lastSymbol) ?? null;
   }
@@ -193,15 +219,15 @@ export class DerivSocket {
   private lastSymbol: SymbolCode = 'BOOM1000';
 
   connect(): void {
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+    if (this.ws && (this.ws.readyState === 1 || this.ws.readyState === 0)) {
       return;
     }
     this.manualClose = false;
     this.setStatus('connecting');
 
-    let socket: WebSocket;
+    let socket: SocketLike;
     try {
-      socket = new WebSocket(this.config.url);
+      socket = this.config.socketFactory ? this.config.socketFactory() : (new WebSocket(this.config.url) as unknown as SocketLike);
     } catch (err) {
       this.emitError(`Unable to open socket: ${(err as Error).message}`, false);
       this.scheduleReconnect();
@@ -292,7 +318,7 @@ export class DerivSocket {
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.heartbeatTimer = setInterval(() => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      if (!this.ws || this.ws.readyState !== 1) return;
       this.heartbeatSentAt = performance.now();
       // `ping` is a public call and returns `pong`; we time the round trip.
       this.sendRaw({ ping: 1 });
@@ -314,7 +340,7 @@ export class DerivSocket {
   // ────────────────────────────────────────────────────────────── messaging ──
 
   private sendRaw(payload: Record<string, unknown>): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.ws || this.ws.readyState !== 1) {
       throw new Error('WebSocket is not connected');
     }
     this.ws.send(JSON.stringify(payload));
@@ -323,7 +349,7 @@ export class DerivSocket {
   /** Send a request and await the correlated response. */
   request(payload: Record<string, unknown>, label = 'request'): Promise<DerivResponse> {
     return new Promise<DerivResponse>((resolve, reject) => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      if (!this.ws || this.ws.readyState !== 1) {
         reject(new Error(`${label}: socket not connected`));
         return;
       }
@@ -456,7 +482,7 @@ export class DerivSocket {
   /** Like request(), but with a caller-supplied req_id. */
   private sendWithId(reqId: number, payload: Record<string, unknown>, label: string): Promise<DerivResponse> {
     return new Promise<DerivResponse>((resolve, reject) => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      if (!this.ws || this.ws.readyState !== 1) {
         reject(new Error(`${label}: socket not connected`));
         return;
       }
@@ -492,7 +518,7 @@ export class DerivSocket {
       this.subscriptionByServerId.delete(sub.id);
       // Best-effort forget; ignore failures (socket may already be gone).
       try {
-        if (this.ws?.readyState === WebSocket.OPEN) {
+        if (this.ws?.readyState === 1) {
           void this.request({ forget: sub.id }, `forget:${key}`).catch(() => undefined);
         }
       } catch {
@@ -810,7 +836,7 @@ export class DerivSocket {
       strategyId: '',
       peakFavourable: 0,
       closing: false,
-      simulated: this.config.mode === 'simulator',
+      simulated: this.isSimulatedTransport,
     };
 
     this.watchContract(contractId);
@@ -897,7 +923,7 @@ export class DerivSocket {
         strategyId: '',
         peakFavourable: Math.max(0, priceDeltaToPoints(currentSpot - entrySpot)),
         closing: false,
-        simulated: this.config.mode === 'simulator',
+        simulated: this.isSimulatedTransport,
       };
       this.events.emit('position', position);
       return;
@@ -923,7 +949,7 @@ export class DerivSocket {
       slippagePoints: 0,
       closeReason: 'Deriv settlement',
       strategyId: '',
-      simulated: this.config.mode === 'simulator',
+      simulated: this.isSimulatedTransport,
     };
     this.events.emit('closed', closed);
     this.events.emit('positionRemoved', { contractId });

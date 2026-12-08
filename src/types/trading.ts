@@ -1,7 +1,8 @@
 import type { SymbolCode } from './market';
 
 /** Where the socket actually points. */
-export type TransportMode = 'direct' | 'relay' | 'simulator';
+/** `browser-sim` runs the simulator inside the page — used on serverless hosts. */
+export type TransportMode = 'direct' | 'relay' | 'simulator' | 'browser-sim';
 
 export type ConnectionStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 

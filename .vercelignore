@@ -1,0 +1,7 @@
+# Server-side pieces cannot run on Vercel's serverless functions (no WS upgrade).
+server/
+scripts/
+docs/
+*.md
+.env
+.env.local

@@ -8,7 +8,8 @@
  * localStorage entry can never inject an unsafe setting.
  */
 import { create } from 'zustand';
-import { DerivSocket } from '@/services/derivSocket';
+import { DerivSocket, type SocketLike } from '@/services/derivSocket';
+import { BrowserSimulatorSocket } from '@/services/browserSimulator';
 import { StrategyManager } from '@/strategies/StrategyManager';
 import { SpikeHunterStrategy, DEFAULT_SPIKE_CONFIG, type SpikeHunterConfig } from '@/strategies/Strategy1_SpikeHunter';
 import type { Candle, SymbolCode, Tick, Timeframe } from '@/types/market';
@@ -147,24 +148,35 @@ const sanitiseRisk = (value: unknown): RiskLimits => {
   };
 };
 
+/**
+ * Decide where the data comes from.
+ *
+ * Order of precedence:
+ *  1. `?transport=` query parameter (explicit operator choice, always wins).
+ *  2. The hosted build on a serverless platform: no WebSocket server exists, so
+ *     fall back to the in-browser simulator instead of a feed that can never
+ *     connect.
+ *  3. Local/self-hosted: the relay, which enforces limits server-side.
+ */
 const resolvedTransport = (): { url: string; mode: TransportMode } => {
   const params = new URLSearchParams(window.location.search);
   const forced = params.get('transport');
-  const appId = (import.meta.env.VITE_DERIV_APP_ID as string | undefined) ?? '1089';
+  const appId = import.meta.env.VITE_DERIV_APP_ID ?? '1089';
+  const wsOrigin = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`;
 
-  if (forced === 'simulator' || forced === 'relay' || forced === 'direct') {
-    const url =
-      forced === 'simulator'
-        ? `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/sim`
-        : forced === 'relay'
-          ? `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/relay`
-          : `wss://ws.derivws.com/websockets/v3?app_id=${appId}`;
-    return { url, mode: forced };
+  if (forced === 'simulator' || forced === 'browser-sim' || forced === 'relay' || forced === 'direct') {
+    if (forced === 'browser-sim') return { url: 'browser-sim', mode: 'browser-sim' };
+    if (forced === 'simulator') return { url: `${wsOrigin}/sim`, mode: 'simulator' };
+    if (forced === 'relay') return { url: `${wsOrigin}/relay`, mode: 'relay' };
+    return { url: `wss://ws.derivws.com/websockets/v3?app_id=${appId}`, mode: 'direct' };
   }
 
-  // Default: use the local relay, which enforces server-side limits. The
-  // simulator is opt-in via ?transport=simulator (or the UI button).
-  return { url: `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/relay`, mode: 'relay' };
+  // Serverless hosting (Vercel et al.) cannot host the Node relay.
+  if (import.meta.env.VITE_SERVERLESS_HOSTING === 'true') {
+    return { url: 'browser-sim', mode: 'browser-sim' };
+  }
+
+  return { url: `${wsOrigin}/relay`, mode: 'relay' };
 };
 
 export const useWorkstation = create<WorkstationState>((set, get) => {
@@ -240,7 +252,13 @@ export const useWorkstation = create<WorkstationState>((set, get) => {
       initGuard = true;
 
       const { url, mode } = resolvedTransport();
-      socket = new DerivSocket({ url, mode });
+      // The browser simulator exposes the same WebSocket surface DerivSocket
+      // uses, so the client code below is identical in every mode.
+      const transportSocket: SocketLike =
+        mode === 'browser-sim'
+          ? new BrowserSimulatorSocket()
+          : (new WebSocket(url) as unknown as SocketLike);
+      socket = new DerivSocket({ url, mode, socketFactory: () => transportSocket });
       set({ transport: mode });
 
       const offStatus = socket.events.on('status', ({ status, transport, latencyMs, attempt }) => {
