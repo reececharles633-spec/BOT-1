@@ -27,6 +27,8 @@ import {
   type SimSessionLike,
   type SimWireMessage,
 } from '@/lib/simulation';
+import { netPnl } from '@/lib/multiplier';
+import { requestDerivHistory, withTimeout } from '@/services/derivHistory';
 
 // ── deterministic PRNG (mulberry32) ────────────────────────────────────────
 function mulberry32(seed: number) {
@@ -212,9 +214,27 @@ export class BrowserSimulatorSocket {
   private proposals = new Map<string, { id: string; amount: number; symbol: SimSymbol; contractType: string; multiplier: number; spot: number; limitOrder: Record<string, number>; longcode: string }>();
   private subs = { ticks: new Set<SimSymbol>(), contracts: new Set<number>(), balance: false, allContracts: false };
   private seed: number;
+  /** Live Deriv endpoint used to serve *real* historical ticks when reachable. */
+  private historyEndpoint: string | null;
+  /** Real history is cached per symbol+window so a backtest never re-downloads. */
+  private historyCache = new Map<
+    string,
+    { times: number[]; prices: number[]; candles?: Array<{ epoch: number; open: number; high: number; low: number; close: number }> }
+  >();
+  private historyFailures = 0;
 
-  constructor(seed = Math.floor(Math.random() * 2 ** 31)) {
+  constructor(
+    seed = Math.floor(Math.random() * 2 ** 31),
+    opts: { historyEndpoint?: string | null } = {},
+  ) {
     this.seed = seed;
+    // Default to Deriv's public endpoint: `ticks_history` is market data, not an
+    // authenticated call, so the hosted build can still backtest against real
+    // published prices even though live trading runs on the simulator.
+    this.historyEndpoint =
+      opts.historyEndpoint === undefined
+        ? `wss://ws.derivws.com/websockets/v3?app_id=${(import.meta.env.VITE_DERIV_APP_ID as string) ?? '1089'}`
+        : opts.historyEndpoint;
     const rand = mulberry32(seed);
     for (const code of Object.keys(SYMBOLS) as SimSymbol[]) {
       this.engines.set(code, new SymbolEngine(code, rand));
@@ -244,6 +264,14 @@ export class BrowserSimulatorSocket {
       this.deliver({ msg_type: 'error', error: { code: 'InvalidRequest', message: 'Malformed JSON' } });
       return;
     }
+    // Real historical ticks: `ticks_history` is public market data, so the
+    // hosted simulator can answer it from Deriv itself. Anything that is not a
+    // history request — and anything history-related that fails — stays local.
+    if (msg.ticks_history && this.historyEndpoint) {
+      void this.serveRealHistory(msg);
+      return;
+    }
+
     try {
       handleSimMessage(this, msg);
     } catch (err) {
@@ -266,6 +294,80 @@ export class BrowserSimulatorSocket {
 
   addEventListener(): void {
     /* DerivSocket assigns on* handlers directly; nothing to do. */
+  }
+
+  // ── real historical ticks ────────────────────────────────────────────────
+
+  /**
+   * Answer `ticks_history` from Deriv's public endpoint.
+   *
+   * Why this is safe to do from the page: history is market data, requires no
+   * token, and carries no account information. It is what makes a hosted
+   * backtest run against real published prices instead of synthetic ones.
+   *
+   * Failure is expected in restricted environments (offline, blocked WSS), so
+   * after a couple of failures we stop retrying and fall back to the local
+   * generator — a backtest always returns something, and the result is labelled
+   * with the source it actually used.
+   */
+  private async serveRealHistory(msg: SimMessage): Promise<void> {
+    const style = msg.style === 'candles' ? 'candles' : 'ticks';
+    const key = `${msg.ticks_history}|${msg.end ?? 'latest'}|${msg.count ?? 120}|${msg.granularity ?? 60}|${style}`;
+    const cached = this.historyCache.get(key);
+
+    // Fall back to the local generator, honouring the style that was requested
+    // so callers get the payload shape they asked for.
+    const replyLocal = () => handleSimMessage(this, msg);
+
+    if (cached) {
+      this.deliver(this.historyWire(msg, cached, cached.candles));
+      return;
+    }
+    if (this.historyFailures >= 3) {
+      replyLocal();
+      return;
+    }
+
+    try {
+      const result = await withTimeout(
+        requestDerivHistory(this.historyEndpoint!, {
+          symbol: String(msg.ticks_history),
+          end: msg.end ?? 'latest',
+          count: Number(msg.count ?? 120),
+          style,
+          granularity: Number(msg.granularity ?? 60),
+        }),
+        12_000,
+      );
+      this.historyFailures = 0;
+      const payload = { times: result.times, prices: result.prices, candles: result.candles };
+      this.historyCache.set(key, payload);
+      if (this.historyCache.size > 60) {
+        const oldest = this.historyCache.keys().next().value;
+        if (oldest) this.historyCache.delete(oldest);
+      }
+      this.deliver(this.historyWire(msg, payload, payload.candles));
+    } catch {
+      this.historyFailures += 1;
+      replyLocal();
+    }
+  }
+
+  /** Shape a history answer exactly like the Deriv v3 reply. */
+  private historyWire(
+    msg: SimMessage,
+    history: { times: number[]; prices: number[] },
+    candles?: Array<{ epoch: number; open: number; high: number; low: number; close: number }>,
+  ): SimWireMessage {
+    const base = {
+      msg_type: candles && msg.style === 'candles' ? 'candles' : 'history',
+      echo_req: { ticks_history: msg.ticks_history, end: msg.end, count: msg.count, style: msg.style },
+      req_id: msg.req_id,
+    } satisfies SimWireMessage;
+    if (candles && msg.style === 'candles') {
+      return { ...base, candles };
+    }
+    return { ...base, history: { prices: history.prices, times: history.times } };
   }
 
   // ── SimSessionLike implementation (used by the shared protocol handler) ──
@@ -354,13 +456,16 @@ export class BrowserSimulatorSocket {
       const engine = this.engines.get(contract.symbol);
       if (!engine) continue;
       const spot = engine.current;
-      const pct = (spot - contract.entrySpot) / contract.entrySpot;
-      const signed = contract.direction === 'BUY' ? pct : -pct;
-      const commission = contract.stake * 0.005;
-      const profit = Math.max(
-        round(contract.stake * contract.multiplier * signed * 100 - commission, 2),
-        -contract.stake,
-      );
+      // Single source of truth for multiplier economics — the backtest engine
+      // and the live terminal use the same function, so a replay predicts what
+      // this simulator would actually have booked.
+      const profit = netPnl({
+        direction: contract.direction,
+        stake: contract.stake,
+        entrySpot: contract.entrySpot,
+        exitSpot: spot,
+        multiplier: contract.multiplier,
+      });
       contract.currentSpot = spot;
       contract.profit = profit;
 

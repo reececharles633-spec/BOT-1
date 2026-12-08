@@ -47,7 +47,7 @@ export function LogsPanel() {
   };
 
   return (
-    <section className="panel min-h-0">
+    <section className="panel lg:min-h-0">
       <header className="panel-header">
         <span className="panel-title">
           <Terminal className="h-3.5 w-3.5" />
@@ -87,7 +87,7 @@ export function LogsPanel() {
       <div
         ref={scrollRef}
         onScroll={onScroll}
-        className="min-h-0 flex-1 overflow-y-auto bg-terminal-950/60 px-2 py-1.5 font-mono text-[11px] leading-[1.55]"
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-terminal-950/60 px-2 py-1.5 font-mono text-[11px] leading-[1.55] max-lg:max-h-[45vh]"
         role="log"
         aria-live="polite"
       >
