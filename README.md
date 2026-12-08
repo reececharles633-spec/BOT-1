@@ -76,7 +76,7 @@ npm start          # single Node process serving dist/ + /relay + /sim on :8787
 
 ---
 
-## Three transport modes
+## Four transport modes
 
 All three speak the same Deriv v3 message shapes, so the browser code is identical. Switch with the
 Settings dialog, or force one with a query parameter:
@@ -89,6 +89,38 @@ Settings dialog, or force one with a query parameter:
 
 The simulator is **not** a backtester and **not** a price oracle — it exists so the entire application
 (including the strategy's risk path) can be exercised without credentials.
+
+---
+
+## Hosted deployment (Vercel)
+
+**Production: <https://deriv-spike-workstation.vercel.app>**
+
+Serverless functions cannot accept a WebSocket upgrade, so the Node relay above cannot run on Vercel.
+The hosted build therefore runs a fourth mode, `browser-sim`, which mounts the *same* protocol handler
+(`src/lib/simulation.ts`) inside the page behind a WebSocket-shaped object
+(`src/services/browserSimulator.ts`). `DerivSocket` receives it through an injectable `socketFactory`,
+so the client is transport-agnostic and the relay/direct paths are untouched.
+
+| Mode | URL | What it is |
+| --- | --- | --- |
+| `browser-sim` | `?transport=browser-sim` | The simulator running in the page. Used automatically when `VITE_SERVERLESS_HOSTING=true`. |
+
+The generator is seeded, so a given seed always produces the same prices — useful when comparing a
+screenshot against a bug report. Hosted builds are badged as simulated and the risk gates still
+refuse real-money routing, so the public URL is a **demo surface only**. To trade for real, run the
+app locally with the relay.
+
+Deploying:
+
+```bash
+npm run build:web          # static bundle into dist/
+npx vercel --prod          # or connect the repo in the Vercel dashboard
+```
+
+`vercel.json` sets the framework, build command and SPA rewrites; `.vercelignore` keeps `server/`,
+`scripts/` and `docs/` out of the upload. The one required environment variable is
+`VITE_SERVERLESS_HOSTING=true` (production, preview and development).
 
 ---
 
