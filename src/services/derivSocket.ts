@@ -138,6 +138,8 @@ export interface DerivSocketConfig {
   socketFactory?: () => SocketLike;
   /** Milliseconds before a request is considered lost. */
   requestTimeoutMs?: number;
+  /** How long a queued request waits for the socket to finish connecting. */
+  connectTimeoutMs?: number;
   /** Max reconnect attempts before giving up (0 = infinite). */
   maxReconnectAttempts?: number;
 }
@@ -156,6 +158,13 @@ export class DerivSocket {
   readonly events = new Emitter<DerivEventMap>();
 
   private ws: SocketLike | null = null;
+  /**
+   * Callers that asked to send while the socket was still CONNECTING.
+   * Resolving these on `onopen` instead of rejecting them removes a real race:
+   * the UI mounts and subscribes on first paint, which is usually a few
+   * milliseconds before the handshake completes.
+   */
+  private openWaiters: (() => void)[] = [];
   private config: DerivSocketConfig;
   private reqId = 1;
   private pending = new Map<number, PendingRequest>();
@@ -238,6 +247,7 @@ export class DerivSocket {
     socket.onopen = () => {
       this.attempt = 0;
       this.setStatus('connected');
+      this.flushOpenWaiters();
       this.startHeartbeat();
       this.replaySubscriptions();
       if (this.authorizedSession) {
@@ -265,6 +275,7 @@ export class DerivSocket {
     socket.onclose = (event) => {
       this.stopHeartbeat();
       this.ws = null;
+      this.flushOpenWaiters();
       this.rejectAllPending('Connection closed');
       if (this.manualClose) {
         this.setStatus('disconnected');
@@ -339,6 +350,32 @@ export class DerivSocket {
 
   // ────────────────────────────────────────────────────────────── messaging ──
 
+  /**
+   * Resolve once the socket is OPEN. Rejects after `connectTimeoutMs` so a
+   * dead transport still surfaces an error instead of hanging forever.
+   */
+  private whenOpen(label: string): Promise<void> {
+    if (this.ws && this.ws.readyState === 1) return Promise.resolve();
+    const timeout = this.config.connectTimeoutMs ?? 10_000;
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.openWaiters = this.openWaiters.filter((w) => w !== waiter);
+        reject(new Error(`${label}: socket not connected`));
+      }, timeout);
+      const waiter = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      this.openWaiters.push(waiter);
+    });
+  }
+
+  private flushOpenWaiters(): void {
+    const waiters = this.openWaiters;
+    this.openWaiters = [];
+    for (const waiter of waiters) waiter();
+  }
+
   private sendRaw(payload: Record<string, unknown>): void {
     if (!this.ws || this.ws.readyState !== 1) {
       throw new Error('WebSocket is not connected');
@@ -348,26 +385,7 @@ export class DerivSocket {
 
   /** Send a request and await the correlated response. */
   request(payload: Record<string, unknown>, label = 'request'): Promise<DerivResponse> {
-    return new Promise<DerivResponse>((resolve, reject) => {
-      if (!this.ws || this.ws.readyState !== 1) {
-        reject(new Error(`${label}: socket not connected`));
-        return;
-      }
-      const reqId = this.reqId++;
-      const timeout = this.config.requestTimeoutMs ?? 20_000;
-      const timer = setTimeout(() => {
-        this.pending.delete(reqId);
-        reject(new Error(`${label}: timed out after ${timeout}ms`));
-      }, timeout);
-      this.pending.set(reqId, { resolve, reject, timer, label });
-      try {
-        this.ws.send(JSON.stringify({ ...payload, req_id: reqId }));
-      } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(reqId);
-        reject(err as Error);
-      }
-    });
+    return this.sendWithId(undefined, payload, label);
   }
 
   private rejectAllPending(reason: string): void {
@@ -480,23 +498,27 @@ export class DerivSocket {
   }
 
   /** Like request(), but with a caller-supplied req_id. */
-  private sendWithId(reqId: number, payload: Record<string, unknown>, label: string): Promise<DerivResponse> {
+  private async sendWithId(
+    reqId: number | undefined,
+    payload: Record<string, unknown>,
+    label: string,
+  ): Promise<DerivResponse> {
+    await this.whenOpen(label);
+    const id = reqId ?? this.reqId++;
+    const socket = this.ws;
+    if (!socket || socket.readyState !== 1) throw new Error(`${label}: socket not connected`);
     return new Promise<DerivResponse>((resolve, reject) => {
-      if (!this.ws || this.ws.readyState !== 1) {
-        reject(new Error(`${label}: socket not connected`));
-        return;
-      }
       const timeout = this.config.requestTimeoutMs ?? 20_000;
       const timer = setTimeout(() => {
-        this.pending.delete(reqId);
+        this.pending.delete(id);
         reject(new Error(`${label}: timed out after ${timeout}ms`));
       }, timeout);
-      this.pending.set(reqId, { resolve, reject, timer, label });
+      this.pending.set(id, { resolve, reject, timer, label });
       try {
-        this.ws.send(JSON.stringify({ ...payload, req_id: reqId }));
+        socket.send(JSON.stringify({ ...payload, req_id: id }));
       } catch (err) {
         clearTimeout(timer);
-        this.pending.delete(reqId);
+        this.pending.delete(id);
         reject(err as Error);
       }
     });

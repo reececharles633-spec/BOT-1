@@ -238,6 +238,29 @@ describe('in-browser simulator transport', () => {
     b.close();
   });
 
+  it('queues requests issued before the socket finishes connecting', async () => {
+    // Regression: the UI subscribes on first paint, which happens before the
+    // WebSocket handshake settles. Requests used to be rejected outright with
+    // "socket not connected", so the hosted build opened with error rows and an
+    // empty chart. They must now wait for OPEN instead of failing.
+    const socket = new DerivSocket({
+      url: 'browser-sim',
+      mode: 'browser-sim',
+      socketFactory: () => new BrowserSimulatorSocket(21),
+    });
+
+    socket.connect();
+    // Issued while still CONNECTING.
+    const [candles, ticks] = await Promise.all([
+      socket.loadCandles('BOOM1000', 60, 5),
+      socket.request({ ticks_history: 'BOOM1000', count: 5, end: 'latest', style: 'ticks' }),
+    ]);
+    socket.disconnect();
+
+    expect(candles.length).toBe(5);
+    expect(ticks.msg_type).toBe('history');
+  });
+
   it('rejects a stake the risk engine forbids before any order is sent', async () => {
     harness = await build({ maxStakePerTrade: 1 });
     const result = await harness.manager.executeEntry({

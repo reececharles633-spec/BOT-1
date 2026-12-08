@@ -100,6 +100,15 @@ export class SpikeHunterStrategy implements ITradingStrategy {
 
   /** Recent tick deltas, used to validate that a spike is statistically real. */
   private recentDeltas: number[] = [];
+  /**
+   * Monotonic tick counter for the structure-refresh throttle.
+   *
+   * This must be its own counter, not `recentDeltas.length % 10`: the delta
+   * buffer is capped at MAX_RECENT_DELTAS, so once it fills, `length % 10`
+   * stops advancing and zones would never refresh again. It also never fired
+   * on the first tick, which left the strategy IDLE on a fresh page load.
+   */
+  private ticksSinceZoneRefresh = 0;
   /** Positions opened by *this* strategy. */
   private owned = new Set<string>();
   /** Per-contract trailing bookkeeping. */
@@ -127,6 +136,7 @@ export class SpikeHunterStrategy implements ITradingStrategy {
     this.activeZone = null;
     this.distanceToZone = null;
     this.recentDeltas = [];
+    this.ticksSinceZoneRefresh = 10;
     this.owned.clear();
     this.trail.clear();
     this.entryPrice.clear();
@@ -169,8 +179,14 @@ export class SpikeHunterStrategy implements ITradingStrategy {
     // 1. Risk management always runs first — never let a tick pass unmanaged.
     await this.manageOpenTrades(tick);
 
-    // 2. Structure refresh, throttled to once per 10 ticks.
-    if (this.recentDeltas.length % 10 === 0) this.refreshZones(market);
+    // 2. Structure refresh, throttled to once per 10 ticks. The first tick
+    //    always refreshes so structure appears immediately after a load.
+    if (this.ticksSinceZoneRefresh >= 10) {
+      this.ticksSinceZoneRefresh = 0;
+      this.refreshZones(market);
+    } else {
+      this.ticksSinceZoneRefresh += 1;
+    }
 
     // 3. Entry evaluation is skipped while a position is open at max capacity.
     const open = this.openPositions();
